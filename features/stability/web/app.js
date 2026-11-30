@@ -1,6 +1,6 @@
 const state = {
   inventory: [], channels: [], candidates: [], baselines: [], baselineIds: {}, schedules: [], runs: [], reportGroups: [],
-  maxConcurrentProbes: 2, timetable: {modeltrace_times: [], nerfed_times: []}, timetableDefaults: null, previewGeneration: 0,
+  maxConcurrentProbes: 2, timetableMaxConcurrentProbes: 8, timetable: {modeltrace_times: [], nerfed_times: []}, timetableDefaults: null, previewGeneration: 0,
   reportView: "overview", reportDemo: false, reportData: null, reportGeneration: 0, realReportFilters: null,
 };
 const $ = (selector) => document.querySelector(selector);
@@ -67,10 +67,14 @@ async function loadHealth() {
     }
     $("#health-card").classList.toggle("bad", !okay);
     $("#health-label").textContent = okay ? "服务正常" : "服务降级";
-    $("#health-detail").textContent = `${data.scheduler.active_runs} 个任务运行中 · 请求最多 ${state.maxConcurrentProbes} 并发`;
+    const scheduledFanout = Number(data.scheduled_integrity_executor?.timetable_max_concurrent_probes);
+    if (Number.isInteger(scheduledFanout) && scheduledFanout > 0) state.timetableMaxConcurrentProbes = scheduledFanout;
+    const fanoutText = Number.isInteger(scheduledFanout) ? ` · 定时倍率分组最多 ${scheduledFanout} 并发` : "";
+    $("#health-detail").textContent = `${data.scheduler.active_runs} 个任务运行中 · 普通请求最多 ${state.maxConcurrentProbes} 并发${fanoutText}`;
     const scheduled = data.scheduled_integrity_executor ?? data.layered_executor;
+    const fanout = Number(scheduled?.timetable_max_concurrent_probes);
     $("#layered-executor-status").textContent = scheduled?.enabled && scheduled?.running
-      ? "定时采样已启用；MT 与 Nerfed 按已保存的启用计划自动运行，暂停计划即可停止。"
+      ? `定时采样已启用；能力题按倍率分组并发，最多同时 ${Number.isInteger(fanout) ? fanout : "-"} 个目标，暂停计划即可停止。`
       : "定时采样服务未运行；请检查服务状态，已保存的计划时刻不会自动补采。";
   } catch {
     $("#health-card").classList.add("bad");
@@ -181,7 +185,7 @@ function renderSchedules() {
     if (schedule.plan_version === "layered-integrity-v3") {
       const c = schedule.layered_config, groupIds = c.group_ids || c.registry_channel_ids || [], n = groupIds.length;
       const targetCount = Object.keys(c.target_bindings || {}).length || n;
-      const total = targetCount * 6 * c.modeltrace_times.length;
+      const total = targetCount * 2 * c.modeltrace_times.length;
       const groupLabels = groupIds.map(id => {
         const meta = c.group_meta?.[String(id)] || {};
         const candidate = state.candidates.find(item => (item.registry_group_id || item.registry_channel_id) === id);
@@ -189,9 +193,9 @@ function renderSchedules() {
         const families = meta.families || candidate?.group_families || [];
         return families.length ? `${label}（${families.join("、")}）` : label;
       });
-      card.append(text("p", `每天 · ${n} 个倍率分组 · MT / Nerfed 同轮采样 · ${c.modeltrace_times.length} 个采样时刻`));
+      card.append(text("p", `每天 · ${n} 个倍率分组 · 能力题双轨同轮采样 · ${c.modeltrace_times.length} 个采样时刻`));
       if (groupLabels.length) card.append(text("p", `分组：${groupLabels.join("、")}`));
-      card.append(text("p", `${schedule.timezone} · 首次 ${total} 次，断联最多再重试三次 · 用户报告仅展示结论`));
+      card.append(text("p", `${schedule.timezone} · 首次 ${total} 次 · 倍率分组最多 ${state.timetableMaxConcurrentProbes} 并发 · 断联最多再重试三次 · 用户报告仅展示结论`));
     } else if (schedule.plan_version === "layered-integrity-v1") {
       const config = schedule.layered_config;
       const n = config.registry_channel_ids.length;
@@ -338,7 +342,9 @@ function renderLayeredRun(root, run) {
     const group = state.candidates.find((item) => (item.registry_group_id || item.registry_channel_id) === slot.registry_channel_id);
     card.append(text("h3", `${slot.slot} · ${multiplierGroupLabel(group || {group_family: slot.group_family, group_multiplier: slot.group_multiplier})} · 上游 ${slot.source_channel_name || group?.source_channel_name || group?.name || "未知"} · ${slot.model}/${slot.protocol}`));
     card.append(text("p", `费用估算 USD ${evidence.fees?.estimated_usd ?? "unknown"} · reasoning 用量见导出；不设每日金额上限`));
-    card.append(text("p", `${slot.status}${slot.reason ? " · " + slot.reason : ""} · 计划 ${evidence.planned ?? (slot.method === "canary" ? 192 : slot.method === "modeltrace" ? 3 : 1)} · 尝试 ${evidence.attempted ?? 0} · 有效 ${evidence.valid ?? 0} · 无效 ${evidence.invalid ?? 0} · unknown ${evidence.unknown ?? 0} · not_run ${evidence.not_run ?? "未测"}`));
+    const methodLabel = {modeltrace: "糖果题", nerfed: "算法策略题", canary: "Canary", health: "探活"}[slot.method] || slot.method;
+    const planned = evidence.planned ?? (slot.method === "canary" ? 192 : 1);
+    card.append(text("p", `${methodLabel} · ${slot.status}${slot.reason ? " · " + slot.reason : ""} · 计划 ${planned} · 尝试 ${evidence.attempted ?? 0} · 有效 ${evidence.valid ?? 0} · 无效 ${evidence.invalid ?? 0} · unknown ${evidence.unknown ?? 0} · not_run ${evidence.not_run ?? "未测"}`));
     if (slot.method === "canary") {
       card.append(text("p", `当前成绩 ${percent(score.score)}（${score.correct ?? 0}/${score.total ?? 192}）· ${score.status || "incomplete"} · baseline ${evidence.baseline_id ?? "未选定，能力未评估"}`));
       if (score.comparison) card.append(text("p", JSON.stringify(score.comparison)));
@@ -347,6 +353,10 @@ function renderLayeredRun(root, run) {
         if (!label) return;
         try { const result = await api("/api/baselines", {method:"POST", body:JSON.stringify({slot_key:slot.slot_key,label})}); toast(`baseline #${result.id} 已锁定；编辑计划可显式选择`); } catch (error) { toast(error.message); }
       }));
+    } else if (score.strategy_id?.startsWith("ability-")) {
+      const correct = score.correct ?? Object.values(score.outcomes || {}).filter(Boolean).length;
+      card.append(text("p", `能力题成绩 ${correct}/${planned} · ${score.status || "incomplete"} · baseline ${evidence.baseline_id ?? "未选定"}`));
+      if (score.comparison) card.append(text("p", JSON.stringify(score.comparison)));
     } else if (score.source_verdict) card.append(text("p", `行为线索 ${score.source_verdict} · ${score.prediction || "证据不足"} · calibration unvalidated`));
     if (evidence.review_suggestion) card.append(text("p", `${evidence.incident_id} · ${evidence.review_suggestion}`));
     if (slot.registry_channel_id && slot.method !== "health") {
@@ -389,13 +399,13 @@ function renderTimetable() {
         const label = text("label", ""), input = document.createElement("input");
         input.type = "checkbox"; input.dataset.method = method; input.dataset.clock = clock;
         input.checked = state.timetable[method + "_times"].includes(clock);
-        input.setAttribute("aria-label", `MT / Nerfed ${clock}`);
+        input.setAttribute("aria-label", `能力题双轨 ${clock}`);
         input.addEventListener("change", () => {
           const key = method + "_times", selected = new Set(state.timetable[key]);
           input.checked ? selected.add(clock) : selected.delete(clock);
           state.timetable.modeltrace_times = [...selected].sort(); state.timetable.nerfed_times = [...state.timetable.modeltrace_times]; updateTimetablePreview();
         });
-        label.append(input, document.createTextNode("MT / N")); cell.append(label, document.createElement("br"));
+        label.append(input, document.createTextNode("能力题")); cell.append(label, document.createElement("br"));
       }
       row.append(cell);
     }
@@ -404,7 +414,7 @@ function renderTimetable() {
   table.replaceChildren(head, body);
   const tools = $("#timetable-tools"); tools.replaceChildren();
   for (const method of ["modeltrace"]) {
-    const group = document.createElement("fieldset"); group.append(text("legend", "MT / Nerfed 同步采样时刻"));
+    const group = document.createElement("fieldset"); group.append(text("legend", "能力题双轨同步采样时刻"));
     const actions = text("div", "", "actions");
     const select = chosen => {state.timetable = {modeltrace_times: [...chosen], nerfed_times: [...chosen]}; renderTimetable(); updateTimetablePreview();};
     actions.append(action("全选", () => select([...times])), action("清空", () => select([])), action("恢复默认", () => select([...state.timetableDefaults.modeltrace_times])), action("仅整点", () => select(times.filter((_, i) => i % 6 === 0))));
@@ -423,11 +433,12 @@ async function updateTimetablePreview() {
   try {
     const p = await api("/api/timetable/preview", {method: "POST", body: JSON.stringify({name: "计划预览", daily_times: "00:00", timezone: $("#schedule-timezone").value, targets, plan_version: "layered-integrity-v3", layered_config: state.timetable})});
     if (generation !== state.previewGeneration) return;
-    $("#timetable-preview").textContent = `${p.date} · ${p.channels} 个倍率分组 · ${p.targets} 个统一模型目标 · MT / Nerfed 每轮各 3 题 · 首次 ${p.initial_requests} 次，含断联重试最多 ${p.max_requests} 次${p.max_requests === 0 ? " · 未安排采样" : ""}`;
+    $("#timetable-preview").textContent = `${p.date} · ${p.channels} 个倍率分组 · ${p.targets} 个统一模型目标 · 每轮糖果题、算法策略题各 1 题 · 最多 ${state.timetableMaxConcurrentProbes} 个倍率分组并发 · 首次 ${p.initial_requests} 次，含断联重试最多 ${p.max_requests} 次${p.max_requests === 0 ? " · 未安排采样" : ""}`;
   } catch (error) {if (generation === state.previewGeneration) $("#timetable-preview").textContent = error.message;}
 }
 function reportMultiplier(item) {
-  const labels = {canary: "Canary", modeltrace: "ModelTrace", nerfed: "Nerfed", "nerfed-api": "Nerfed API"};
+  const legacy = item.canary || Object.hasOwn(item.method_multipliers || {}, "canary");
+  const labels = {canary: "Canary", modeltrace: legacy ? "ModelTrace" : "糖果题", nerfed: "算法策略题", "nerfed-api": "Nerfed API"};
   const multipliers = Object.entries(item.method_multipliers || {}).sort(([a], [b]) => a.localeCompare(b));
   const fmt = value => value == null ? "未记录" : `${value}x`;
   const values = multipliers.map(([, value]) => value);
@@ -463,7 +474,7 @@ function renderTimetableOverview(root, data) {
   for (const item of data.rows) {
     const groupId = item.registry_group_id || item.registry_channel_id;
     if (!channels.has(groupId)) channels.set(groupId, new Set());
-    channels.get(groupId).add(item.group_label || `${item.group_family || "未标注家族"} · ${item.group_multiplier ?? item.channel_multiplier ?? "?"}x`);
+    channels.get(groupId).add((item.source_channel_name || item.channel_name || "") + " · " + (item.group_label || `${item.group_family || "未标注家族"} · ${item.group_multiplier ?? item.channel_multiplier ?? "?"}x`));
     const key = `${item.date}:${item.timezone}:${item.scheduled_at_utc}`;
     if (!times.has(key)) times.set(key, {item, cells: new Map()});
     const cells = times.get(key).cells;
@@ -516,6 +527,15 @@ function renderTimetableReport(root, data, run = null, view = "detail") {
     channel.append(text("small", `${item.family || "未标注家族"} · ${item.model_label || item.model || "未知模型"} · ${item.model || "未知模型"}/${item.protocol || "未知协议"}`));
     channel.append(reportMultiplierEvidence(item));
     const decision = text("td", item.conclusion?.label || item.status);
+    if (item.modeltrace?.question_result || item.nerfed?.question_result) {
+      for (const [title, result] of [["糖果题", item.modeltrace], ["算法策略题", item.nerfed]]) {
+        if (result) decision.append(text("p", title + " · " + result.label));
+      }
+    }
+    if (item.round_card_status) {
+      const delivery = {pending:"待发送",sending:"发送中",sent:"已送达",disabled:"未发送",failed_or_unconfirmed:"失败或送达未确认"};
+      decision.append(text("small", "飞书轮报 · " + delivery[item.round_card_status]));
+    }
     if (item.canary) {
       appendCanaryReport(decision, item, data.synthetic);
       decision.append(text("p", item.modeltrace.label), reportEvidence(item, data.synthetic));

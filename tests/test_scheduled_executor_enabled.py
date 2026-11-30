@@ -127,11 +127,12 @@ class ScheduledExecutorEnabledTests(unittest.IsolatedAsyncioTestCase):
                     await self.wait_for(lambda: all(s["status"] in timetable.TERMINAL for s in timetable.slots(run_id)))
                     methods = {s["method"]: s for s in timetable.slots(run_id)}
                     self.assertEqual(set(methods), {"modeltrace", "nerfed"})
-                    for method, count in (("modeltrace", 3), ("nerfed", 3)):
+                    for method, count in (("modeltrace", 1), ("nerfed", 1)):
                         self.assertEqual(methods[method]["status"], "completed")
                         self.assertEqual(methods[method]["summary"]["attempted"], count)
-                        self.assertEqual(methods[method]["summary"]["valid"], count)
-                    self.assertEqual(len(self.requests), 6)
+                        self.assertEqual(methods[method]["summary"]["valid"], 0)
+                    self.assertEqual(methods["nerfed"]["summary"]["question_result"]["invalid_reason"], "answer_format")
+                    self.assertEqual(len(self.requests), 2)
                     report = (await client.get("/stability/api/timetable/report", params={"date": str(self.day)})).json()
                     self.assertEqual(len(report["rows"]), 1)
                     row = report["rows"][0]

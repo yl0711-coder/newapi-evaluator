@@ -512,6 +512,8 @@ async def start() -> None:
     storage.recover_sending_notifications()
     _last_retention_at = None
     if not _loop_task or _loop_task.done():
+        from . import round_cards
+        round_cards.recover()
         _loop_task = asyncio.create_task(_loop(), name="stability-scheduler")
 
 

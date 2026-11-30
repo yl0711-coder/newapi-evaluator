@@ -33,7 +33,7 @@ class TimetableContractTests(unittest.TestCase):
             self.assertEqual({r['method'] for r in rows}, {'modeltrace', 'nerfed'})
             self.assertTrue(all(r['dependency'] is None for r in rows))
             p = timetable.preview(plan['layered_config'], plan['timezone'], day)
-            self.assertEqual((p['initial_requests'], p['max_requests']), (1440, 5760))
+            self.assertEqual((p['initial_requests'], p['max_requests']), (480, 1920))
             self.assertEqual(p['max_retries'], 3)
 
     def test_synchronized_empty_invalid_and_dst(self):
@@ -85,7 +85,7 @@ class TimetableReportLabelTests(unittest.TestCase):
             self.slot('modeltrace', 'Old ModelTrace', 2.5),
             self.slot('nerfed', 'New Nerfed', 9),
         ])[0]
-        self.assertEqual(row['channel_name'], 'ModelTrace: Old ModelTrace / Nerfed: New Nerfed')
+        self.assertEqual(row['channel_name'], '糖果题: Old ModelTrace / 算法策略题: New Nerfed')
         self.assertEqual(row['method_multipliers'], {'modeltrace': 2.5, 'nerfed': 9})
         self.assertEqual(row['multiplier_basis'], '用户配置的渠道倍率标记，未验证实际扣费')
         self.assertIn('modeltrace', row)
@@ -148,10 +148,32 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
     def row(self, method='modeltrace', clock='10:00'):
         return next(r for r in timetable.slots(self.run) if r['method'] == method and r['clock'] == clock)
 
+    async def test_v3_dispatch_fans_out_distinct_targets(self):
+        active = 0
+        peak = 0
+
+        async def fake_execute(slot, *, sender=None):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+
+        slots = [
+            {'slot_key': f'sampling-v3:test:{index}', 'run_id': self.run,
+             'deadline': self.now + 600}
+            for index in range(3)
+        ]
+        executor._timetable_semaphore = None
+        executor._timetable_loop = None
+        with patch.object(executor, 'execute_probe', fake_execute), patch('time.time', return_value=self.now):
+            await asyncio.gather(*(executor.run_timetable_probe(slot) for slot in slots))
+        self.assertEqual(peak, 3)
+
     async def send(self, channel, probe, *, before_send):
         await before_send()
         self.sent.append(probe['id'])
-        return {'status': 'completed', 'text': ' '.join(['42'] * 332), 'input_tokens_reported': 4390, 'output_tokens_reported': 2050}
+        return {'status': 'completed', 'text': json.dumps({"最少颗数":21,"圆形":9,"五角星形":12} if probe["id"]=="candy-anchor" else {"策略是否正确":True,"加入下一项后乘积可能变小":False,"整个数组一定最优":True,"最优子数组一定唯一":False}), 'input_tokens_reported': 4390, 'output_tokens_reported': 2050}
 
     async def finish(self, method='modeltrace', sender=None):
         for _ in range(60):
@@ -167,10 +189,10 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
         for method in timetable.METHODS:
             row = await self.finish(method)
             self.assertEqual(row['status'], 'completed')
-            self.assertEqual((row['summary']['planned'], row['summary']['attempted'], row['summary']['valid']), (3, 3, 3))
-            self.assertEqual(row['summary']['physical_attempts'], 3)
-        self.assertEqual(len(self.sent), 6)
-        self.assertEqual(len(set(self.sent)), 6)
+            self.assertEqual((row['summary']['planned'], row['summary']['attempted'], row['summary']['valid']), (1, 1, 1))
+            self.assertEqual(row['summary']['physical_attempts'], 1)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(set(self.sent)), 2)
         with patch('time.time', return_value=self.now):
             table = report(run_id=self.run)
         self.assertNotIn('canary', table['rows'][0])
@@ -181,15 +203,59 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail, exported)
         self.assertNotIn('synthetic-sampling-credential', json.dumps(exported))
 
+    async def test_parallel_dispatch_reserves_one_worker_per_multiplier_group(self):
+        ready = executor.select_ready_batch(self.now)
+        self.assertEqual([r["registry_channel_id"] for r in ready], [self.channel["id"]])
+        self.assertEqual(executor.select_ready_batch(self.now, active_groups=[self.channel["id"]]), [])
+
+    async def test_round_card_collects_both_failures_once(self):
+        from features.stability.app import round_cards
+        from unittest.mock import AsyncMock
+        async def wrong(channel, probe, *, before_send):
+            await before_send()
+            answer = ({"最少颗数":29,"圆形":12,"五角星形":17} if probe["id"] == "candy-anchor"
+                      else {"策略是否正确":False,"加入下一项后乘积可能变小":True,"整个数组一定最优":False,"最优子数组一定唯一":False})
+            return {"status":"completed","text":json.dumps(answer)}
+        with patch.object(storage,"get_setting",return_value="mock"), patch.object(round_cards,"send_card",new_callable=AsyncMock) as sent:
+            await round_cards.deliver(self.now)
+            sent.assert_not_awaited()
+            await self.finish(sender=wrong)
+            await round_cards.deliver(self.now)
+            await round_cards.deliver(self.now)
+            sent.assert_awaited_once()
+            card = json.dumps(sent.await_args.args[1],ensure_ascii=False)
+            for expected in ("糖果数不为 21","回答 29","策略判断错误","Synthetic sampling","2.5x","lark_md"):
+                self.assertIn(expected,card)
+            self.assertNotIn("synthetic-sampling-credential",card)
+            row = report(run_id=self.run)["rows"][0]
+            self.assertEqual(row["round_card_status"], "sent")
+            self.assertEqual(row["modeltrace"]["label"], "糖果数不为 21（回答 29）")
+            self.assertEqual(row["nerfed"]["label"], "策略判断错误")
+
+    async def test_round_card_reports_unstarted_question_after_partial_cancellation(self):
+        from features.stability.app import round_cards
+        from unittest.mock import AsyncMock
+        await self.finish()
+        with self.registry.connect() as conn:
+            conn.execute("""UPDATE integrity_sampling_occurrences SET status='cancelled',job_id=NULL
+                WHERE run_id=? AND clock='10:00' AND method='nerfed'""", (self.run,))
+        with patch.object(storage, "get_setting", return_value="mock"), patch.object(round_cards, "send_card", new_callable=AsyncMock) as sent:
+            await round_cards.deliver(self.now)
+            sent.assert_awaited_once()
+            card = json.dumps(sent.await_args.args[1], ensure_ascii=False)
+            self.assertIn("请求异常或未测", card)
+            self.assertIn("算法策略题", card)
+            self.assertNotIn("全部通过", card)
+
     async def test_first_failure_three_retries_then_stop(self):
         async def disconnected(channel, probe, *, before_send):
             await before_send(); self.sent.append(probe['id'])
             return {'status': 'network_error'}
         row = await self.finish(sender=disconnected)
-        self.assertEqual((row['summary']['attempted'], row['summary']['physical_attempts'], row['summary']['request_errors']), (3, 12, 3))
+        self.assertEqual((row['summary']['attempted'], row['summary']['physical_attempts'], row['summary']['request_errors']), (1, 4, 1))
         self.assertEqual(row['summary']['not_run'], 0)
         await self.finish(sender=disconnected)
-        self.assertEqual(len(self.sent), 24)
+        self.assertEqual(len(self.sent), 8)
         with patch('time.time', return_value=self.now + 601):
             self.assertIn('无法判定', report(run_id=self.run)['rows'][0]['status'])
 
@@ -198,10 +264,10 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def recovered(channel, probe, *, before_send):
             await before_send(); self.sent.append(probe['id'])
             counts[probe['id']] = counts.get(probe['id'], 0) + 1
-            return {'status': 'timeout'} if counts[probe['id']] == 1 else {'status': 'completed', 'text': ' '.join(['42'] * 332)}
+            return {'status': 'timeout'} if counts[probe['id']] == 1 else {'status': 'completed', 'text': json.dumps({"最少颗数":21,"圆形":9,"五角星形":12} if probe["id"]=="candy-anchor" else {"策略是否正确":True,"加入下一项后乘积可能变小":False,"整个数组一定最优":True,"最优子数组一定唯一":False})}
         row = await self.finish(sender=recovered)
-        self.assertEqual((row['summary']['valid'], row['summary']['physical_attempts'], row['summary']['request_errors']), (3, 6, 0))
-        self.assertEqual(row['summary']['score']['valid_answers'], 3)
+        self.assertEqual((row['summary']['valid'], row['summary']['physical_attempts'], row['summary']['request_errors']), (1, 2, 0))
+        self.assertEqual(row['summary']['score']['valid_answers'], 1)
         self.assertEqual(row['status'], 'completed')
 
     async def test_http_error_does_not_retry_and_preflight_connection_failure_does(self):
@@ -209,14 +275,14 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
             await before_send(); self.sent.append(probe['id'])
             return {'status': 'rate_limited'}
         row = await self.finish(sender=http_error)
-        self.assertEqual(row['summary']['physical_attempts'], 3)
+        self.assertEqual(row['summary']['physical_attempts'], 1)
         async def dns_failure(channel, probe, *, before_send):
             self.sent.append(probe['id'])
             return {'status': 'network_error'}
         self.now = self.start + 36600
         row = await self.finish('nerfed', sender=dns_failure)
         row = self.row('nerfed', '10:10')
-        self.assertEqual(row['summary']['physical_attempts'], 12)
+        self.assertEqual(row['summary']['physical_attempts'], 4)
 
     async def test_unknown_cancel_resume_never_retries_uncertain_send(self):
         async def interrupted(channel, probe, *, before_send):
@@ -228,8 +294,8 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
             executor.resume_run(self.run)
         row = await self.finish()
         self.assertEqual(row['summary']['unknown'], 1)
-        self.assertEqual(row['summary']['physical_attempts'], 3)
-        self.assertEqual(self.sent.count(get_strategy('modeltrace').probes[0].probe_id), 1)
+        self.assertEqual(row['summary']['physical_attempts'], 1)
+        self.assertEqual(self.sent.count(get_strategy('ability-static').probes[0].probe_id), 1)
         self.assertEqual(self.row()['job_id'], original['job_id'])
 
     async def test_save_pause_delete_rechecked_at_final_permit(self):
@@ -250,7 +316,7 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
         with patch('time.time', return_value=self.now + 601):
             executor.settle_pending(self.now + 601)
         self.assertEqual(self.row()['summary'], original['summary'])
-        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(len(self.sent), 2)
         self.assertEqual(storage.pending_runs(100), [])
 
     async def test_edit_future_reopens_past_never_catches_up(self):
@@ -371,6 +437,7 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
             entered.set()
             raise asyncio.CancelledError()
         with patch('time.time', side_effect=lambda: clock[0]), patch.object(executor, 'send_capacity', capacity), \
+                patch.object(executor, 'select_ready_batch', side_effect=lambda now, **kwargs: [executor.select_ready(now)]), \
                 patch.object(executor, 'send_probe_with_capacity', interrupted):
             async with send_capacity():
                 task = asyncio.create_task(executor.dispatch())
@@ -402,7 +469,7 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
         expected = {(channel, method) for channel in (self.channel['id'], second['id']) for method in timetable.METHODS}
         self.assertEqual(set(order[:4]), expected)
         self.assertEqual(order[4:], order[:4])
-        self.assertEqual(len(self.sent), 8)
+        self.assertEqual(len(self.sent), 4)
 
     async def test_orphan_parent_and_missing_control_recover_from_committed_source(self):
         tomorrow = date(2026, 10, 9)
@@ -508,3 +575,13 @@ class ConclusionTests(unittest.TestCase):
         self.assertEqual(method_result(slot)['state'], 'degraded')
         slot['summary']['request_errors'] = 1
         self.assertEqual(method_result(slot)['state'], 'review')
+
+    def test_ability_conclusion_waits_for_baseline_and_reports_degradation(self):
+        def item(status, comparison=None):
+            return {'status': 'completed', 'valid': 6, 'unknown': 0, 'not_run': 0, 'request_errors': 0,
+                    'score': {'strategy_id': 'ability-static', 'status': status,
+                              'outcomes': {str(i): True for i in range(6)}, 'comparison': comparison}}
+        waiting = conclusion({'modeltrace': item('current_only'), 'nerfed': item('current_only')})
+        self.assertEqual(waiting['state'], 'reference_missing')
+        degraded = conclusion({'modeltrace': item('degraded', {'overall': {}}), 'nerfed': item('no_detected_degradation', {'overall': {}})})
+        self.assertEqual(degraded['state'], 'degraded')

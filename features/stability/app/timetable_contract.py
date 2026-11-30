@@ -14,6 +14,11 @@ DEFAULTS = {"modeltrace_times": DEFAULT_TIMES, "nerfed_times": DEFAULT_TIMES, "r
 WINDOWS = {"modeltrace": 600, "nerfed": 600}
 
 
+def manifest_id(method):
+    """Resolve v3 display methods to their objective ability manifests."""
+    return {"modeltrace": "ability-static", "nerfed": "ability-structured"}.get(method, method)
+
+
 def decode_target_key(key):
     """Decode channel:model:protocol keys while allowing ':' in model IDs."""
     try:
@@ -50,7 +55,7 @@ def validate_config(value):
     if config["reasoning_effort"] != "low":
         raise ValueError("十分钟计划固定 low 推理条件")
     if config["modeltrace_times"] != config["nerfed_times"]:
-        raise ValueError("MT 与 Nerfed 必须在同一十分钟时刻采样")
+        raise ValueError("能力题双轨必须在同一十分钟时刻采样")
     return config
 
 

@@ -13,6 +13,7 @@ from shared.api import Selection
 from shared.registry import Conflict, RegistryError, get_registry
 from . import feishu, main as engine, reporting, storage
 from .jobs import AdmissionManager
+from .cache_acceptance import build_plan, conclude, parse_completed_event, validate_prefix, MODES
 from features.token_usage.transport import run_paired_check
 from features.protocol_admission.api import app as protocol_app
 
@@ -191,6 +192,45 @@ app.state.feishu_writer = None
 app.state.admission_manager = None
 app.state.token_usage_check = run_paired_check
 app.get("/api/meta")(engine.meta)
+
+
+@app.get("/api/cache-acceptance/meta")
+async def cache_acceptance_meta():
+    """Return the frozen first-version Responses cache-acceptance contract."""
+    return {
+        "protocol": "responses",
+        "stream": True,
+        "store": False,
+        "modes": {mode: build_plan(mode) for mode in sorted(MODES)},
+        "thresholds": {"ordinary_rate": 0.90, "high_rate": 0.95, "max_abnormal_zero_hits": 1},
+        "execution": "mock_by_default",
+    }
+
+
+class CacheAcceptanceEvaluateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["quick", "formal", "fixed_account"] = "quick"
+    candidate_events: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
+    reference_events: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    reference_ok: bool = False
+    prefix_ok: bool = True
+    complete: bool = False
+
+
+@app.post("/api/cache-acceptance/evaluate")
+async def evaluate_cache_acceptance(body: CacheAcceptanceEvaluateInput):
+    """Evaluate a frozen Responses evidence set.
+
+    This is intentionally an evidence endpoint. It does not send upstream
+    requests, accept credentials, or turn a result into a channel decision.
+    """
+    candidate = [parse_completed_event(event, index, "cold_start" if index == 0 else "continuation")
+                 for index, event in enumerate(body.candidate_events)]
+    conclusion = conclude(mode=body.mode, candidate=candidate, reference_ok=body.reference_ok,
+                          complete=body.complete, prefix_ok=body.prefix_ok)
+    conclusion["reference_samples"] = [parse_completed_event(event, index, "continuation").__dict__
+                                        for index, event in enumerate(body.reference_events)]
+    return conclusion
 
 
 @app.exception_handler(RequestValidationError)

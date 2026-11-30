@@ -27,7 +27,7 @@ PROJECTION_FIELDS = {"request_id", "status", "valid", "invalid_reason", "vector"
                      "family", "input_tokens_reported", "output_tokens_reported", "reasoning_tokens_reported", "latency_ms", "duration_ms",
                      "started_at", "finished_at", "calibration_status", "metadata_status", "observation_schema",
                      "manifest_hash", "probe_id", "numbers", "parsed_numbers", "minimum_numbers", "expected_count",
-                     "analyzable", "row_counts", "format_compliant", "format_errors", "choice", "number", "reservation_exceeded"}
+                     "analyzable", "row_counts", "format_compliant", "format_errors", "choice", "number", "candy_total", "count_correct", "allocation_correct", "reason_correct", "strategy_correct", "unique_correct", "reservation_exceeded"}
 
 
 # Kept under the historical module name for external scripts and old imports.
@@ -66,6 +66,10 @@ def clean_projection(value: dict) -> dict:
         elif key in {"latency_ms", "duration_ms", "started_at", "finished_at"}:
             if type(item) not in {int, float} or not math.isfinite(item) or item < 0:
                 raise ValueError("invalid time projection")
+            clean[key] = item
+        elif key == "candy_total" and type(item) is int and abs(item) <= 9999:
+            clean[key] = item
+        elif key in {"count_correct", "allocation_correct", "reason_correct", "strategy_correct", "unique_correct"} and type(item) is bool:
             clean[key] = item
         else:
             clean[key] = _identifier(item)

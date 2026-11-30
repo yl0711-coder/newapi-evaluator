@@ -13,7 +13,7 @@ from features.integrity.strategies import get_strategy
 from features.integrity import retries
 from . import layered, storage
 
-from .timetable_contract import VERSION, LEGACY_VERSIONS, METHODS, GRID, DEFAULTS, WINDOWS, validate_config, local_epoch, build_slots, decode_target_key
+from .timetable_contract import VERSION, LEGACY_VERSIONS, METHODS, GRID, DEFAULTS, WINDOWS, validate_config, local_epoch, build_slots, decode_target_key, manifest_id
 
 TERMINAL = layered.TERMINAL
 
@@ -24,7 +24,7 @@ def request_limits(method, config=None):
 
 @lru_cache(maxsize=3)
 def _request_limits(method):
-    requests = retries.requests(get_strategy("nerfed-api" if method == "nerfed" else method), DEFAULTS)
+    requests = retries.requests(get_strategy(manifest_id(method)), DEFAULTS)
     return {"max_requests": len(requests), "max_input_tokens": sum(r.input_tokens_reserved for r in requests),
             "max_output_tokens": sum(r.output_tokens_reserved for r in requests)}
 
@@ -53,7 +53,7 @@ def preview(config, timezone, day=None):
     return {**limits, "date": str(day), "timezone": timezone, "occurrences": len(rows),
             "channels": len(config["registry_channel_ids"]), "targets": len(_targets(config)),
             "nerfed_batches": sum(r["method"] == "nerfed" for r in rows),
-            "initial_requests": len(rows) * 3, "max_retries": retries.MAX_RETRIES,
+            "initial_requests": len(rows), "max_retries": retries.MAX_RETRIES,
             "modeltrace_batches": sum(r["method"] == "modeltrace" for r in rows),
             "shared_health": sum(r["method"] == "health" for r in rows), "cost_stopping_limit": None,
             "windows_seconds": WINDOWS, "inflight": 1}
@@ -62,6 +62,9 @@ def preview(config, timezone, day=None):
 def init_tables(registry=None):
     with (registry or get_registry()).connect() as conn:
         conn.executescript("""
+        CREATE TABLE IF NOT EXISTS integrity_round_cards (
+          run_id INTEGER NOT NULL, due REAL NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+          sent_pages INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,due));
         CREATE TABLE IF NOT EXISTS integrity_sampling_controls (
           schedule_id INTEGER PRIMARY KEY, revision REAL NOT NULL, enabled INTEGER NOT NULL,
           timezone TEXT NOT NULL, config_json TEXT NOT NULL);
@@ -200,6 +203,10 @@ def reconcile(schedule, day, *, now=None):
             conn.execute("UPDATE integrity_sampling_days SET budget_timezone=? WHERE run_id=?", (snapshot["timezone"], run_id))
         snapshot = {**snapshot, "layered_config": schedule["layered_config"], "timezone": schedule["timezone"],
                     "revision": schedule["updated_at"], "targets": [{k: t[k] for k in ("id", "registry_channel_id", "model", "protocol")} for t in storage.list_channels(ids=schedule["channel_ids"])]}
+        from .round_cards import freeze_labels
+        snapshot["card_labels"] = freeze_labels(registry, schedule["layered_config"])
+        conn.executemany("INSERT OR IGNORE INTO integrity_round_cards(run_id,due) VALUES(?,?)",
+                         [(run_id, due) for due in {r["due"] for r in rows if r["deadline"] > now and r["due"] > schedule["updated_at"]}])
         for row in rows:
             state = "pending" if row["due"] > schedule["updated_at"] else "skipped"
             reason = "" if state == "pending" else "not_scheduled_before_save"
@@ -251,7 +258,7 @@ def retire_legacy():
             if job:
                 job = ledger.job(job["job_id"])
                 run = storage.get_run(slot["run_id"])
-                summary = integrity.slot_summary(slot, job, get_strategy(slot["method"]), run["snapshot"]["layered_config"], job["target_snapshot"])
+                summary = integrity.slot_summary(slot, job, get_strategy(manifest_id(slot["method"])), run["snapshot"]["layered_config"], job["target_snapshot"])
             layered.update_slot(slot["slot_key"], "cancelled", reason="scheduled_methods_upgraded", summary=summary,
                                 job_id=job["job_id"] if job else None,
                                 target=job["target_snapshot"] if job else None)
@@ -273,7 +280,7 @@ def retire_legacy():
                 job = ledger.job(job["job_id"])
             config = slot["snapshot"]["layered_config"]
             baseline_id = config.get("baseline_ids", {}).get(str(slot["registry_channel_id"]))
-            summary = integrity.slot_summary(slot, job, get_strategy(slot["method"]),
+            summary = integrity.slot_summary(slot, job, get_strategy(manifest_id(slot["method"])),
                         {**config, "baseline_id": baseline_id}, job["target_snapshot"])
             summary["request_errors"] = sum(r.get("status", "completed") not in {"completed", "success", "ok"} for r in job["results"])
             if job["status"] in TERMINAL and job["status"] != "cancelled":
@@ -289,7 +296,7 @@ def retire_legacy():
     for run_id in affected_v2:
         rows = slots(run_id, legacy=True)
         keys = ("planned", "attempted", "valid", "invalid", "unknown", "not_run")
-        counters = {k: sum(r["summary"].get(k, len(get_strategy(r["method"]).probes) if k in {"planned", "not_run"} else 0) for r in rows) for k in keys}
+        counters = {k: sum(r["summary"].get(k, len(get_strategy(manifest_id(r["method"])).probes) if k in {"planned", "not_run"} else 0) for r in rows) for k in keys}
         with storage.cursor() as cur:
             cur.execute("UPDATE runs SET status=?,summary_json=?,notify_status='disabled',finished_at=? WHERE id=? AND status IN ('pending','running')",
                 ("completed" if all(r["status"] == "completed" for r in rows) else "incomplete",

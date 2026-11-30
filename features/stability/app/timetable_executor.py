@@ -1,9 +1,10 @@
-"""One probe per dispatch; priority is chosen before acquiring shared HTTP capacity."""
+"""Bounded v3 fan-out; each multiplier-group target keeps its own ledger."""
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -14,16 +15,52 @@ from features.integrity import retries
 from features.integrity.durable import IntegrityStore, default_pricing
 from features.integrity.strategies import get_strategy
 from features.integrity.scoring import project_observation
-from features.integrity.transport import send_probe, send_capacity, send_probe_with_capacity
+from features.integrity.transport import send_probe, send_probe_with_capacity
 from . import timetable, storage, integrity, layered
+from .timetable_contract import manifest_id
 
 _task = None
 _reconciled = {}
+TIMETABLE_MAX_CONCURRENT_PROBES = 8
+_timetable_semaphore = None
+_timetable_loop = None
+
+
+def timetable_semaphore():
+    """Bound v3 fan-out without changing legacy stability concurrency."""
+    global _timetable_semaphore, _timetable_loop
+    loop = asyncio.get_running_loop()
+    if _timetable_semaphore is None or _timetable_loop is not loop:
+        _timetable_loop = loop
+        _timetable_semaphore = asyncio.Semaphore(TIMETABLE_MAX_CONCURRENT_PROBES)
+    return _timetable_semaphore
+
+
+@asynccontextmanager
+async def send_capacity():
+    """Capacity dedicated to v3 multiplier-group fan-out."""
+    async with timetable_semaphore():
+        yield
+
+
+async def run_timetable_probe(slot):
+    try:
+        async with send_capacity():
+            if slot["deadline"] <= time.time():
+                timetable.update_slot(slot["slot_key"], "expired", reason="window_expired")
+                refresh_run(slot["run_id"])
+                return
+            await execute_probe(slot, sender=send_probe_with_capacity)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        timetable.update_slot(slot["slot_key"], "failed", reason=type(exc).__name__)
+        refresh_run(slot["run_id"])
 
 
 @lru_cache(maxsize=3)
 def strategy(method):
-    return get_strategy("nerfed-api" if method == "nerfed" else method)
+    return get_strategy(manifest_id(method))
 
 
 @lru_cache(maxsize=3)
@@ -61,6 +98,11 @@ def publish(slot, job):
     outputs = logical.pop("outputs")
     summary = integrity.slot_summary(slot, {**job, "results": outputs}, manifest, config, job["target_snapshot"])
     summary.update(logical)
+    if outputs and outputs[0].get("probe_id") in {"candy-anchor", "algorithm-strategy"}:
+        summary["question_result"] = {k: outputs[0][k] for k in (
+            "probe_id","valid","invalid_reason","correct","candy_total","count_correct",
+            "allocation_correct","strategy_correct","reason_correct","unique_correct","duration_ms"
+        ) if k in outputs[0]}
     with get_registry().connect() as conn:
         span = conn.execute("SELECT MIN(created_at),MAX(completed_at) FROM integrity_attempts WHERE job_id=?", (job["job_id"],)).fetchone()
     summary["sampling_started_at"] = span[0]
@@ -89,7 +131,7 @@ def publish_progress(slot, job_id):
 
 def refresh_run(run_id):
     keys = ("planned", "attempted", "valid", "invalid", "unknown", "not_run")
-    planned = "3"
+    planned = str(len(strategy("modeltrace").probes))
     sums = ",".join(f"COALESCE(SUM(COALESCE(json_extract(summary_json,'$.{k}'),{planned if k in {'planned', 'not_run'} else 0})),0)" for k in keys)
     with get_registry().connect() as conn:
         counts = conn.execute("SELECT COUNT(*),SUM(status NOT IN ('completed','partially_completed','cancelled','expired','rejected','failed','skipped')),SUM(status!='completed')," + sums + " FROM integrity_sampling_occurrences WHERE run_id=?", (run_id,)).fetchone()
@@ -124,6 +166,40 @@ def select_ready(now):
                 continue
         return timetable.get_slot(slot["slot_key"])
     return None
+
+
+def select_ready_batch(now, limit=TIMETABLE_MAX_CONCURRENT_PROBES, active_groups=()):
+    """Select distinct ready targets for one same-time fan-out batch."""
+    occupied = set(active_groups)
+    registry = get_registry()
+    with registry.connect() as conn:
+        candidates = [dict(r) for r in conn.execute("""SELECT o.slot_key,o.dependency,o.registry_channel_id FROM integrity_sampling_occurrences o
+          JOIN integrity_sampling_days d ON d.run_id=o.run_id
+          WHERE o.status='pending' AND o.due<=? AND o.deadline>? AND d.cancelled=0
+          ORDER BY o.priority,o.deadline,o.last_probe,o.registry_channel_id,o.due""", (now, now))]
+    selected = []
+    for candidate in candidates:
+        key = candidate["slot_key"]
+        group = candidate["registry_channel_id"]
+        if group in occupied:
+            continue
+        if candidate["dependency"]:
+            dependency = timetable.get_slot(candidate["dependency"])
+            if dependency["status"] not in timetable.TERMINAL:
+                continue
+            if dependency["status"] != "completed" or not dependency["summary"].get("health_pass"):
+                full = timetable.get_slot(key)
+                timetable.update_slot(key, "skipped", reason="health_failed_or_unmeasured")
+                refresh_run(full["run_id"])
+                continue
+        slot = timetable.get_slot(key)
+        if slot is None:
+            continue
+        selected.append(slot)
+        occupied.add(group)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def settle_pending(now):
@@ -202,19 +278,33 @@ async def execute_probe(slot, *, sender=None):
 
 
 async def dispatch():
-    # No slot coroutine holds a lease while waiting in a lower-priority queue.
-    while True:
-        now = time.time()
-        ensure_days(now)
-        settle_pending(now)
-        if select_ready(now) is None:
-            return
-        async with send_capacity():
-            # Selection/claim happen after both global guards are actually held.
-            slot = select_ready(time.time())
-            if slot is not None:
-                await execute_probe(slot, sender=send_probe_with_capacity)
-        await asyncio.sleep(0)
+    # Keep independent multiplier-group workers flowing without a batch barrier.
+    active = {}
+    try:
+        while True:
+            now = time.time()
+            ensure_days(now)
+            settle_pending(now)
+            available = TIMETABLE_MAX_CONCURRENT_PROBES - len(active)
+            if available > 0:
+                slots = select_ready_batch(now, limit=available,
+                                           active_groups=active.values())
+                for slot in slots:
+                    task = asyncio.create_task(run_timetable_probe(slot))
+                    active[task] = slot["registry_channel_id"]
+            if not active:
+                return
+            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                active.pop(task, None)
+                await task
+            await asyncio.sleep(0)
+    finally:
+        pending = list(active)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def tick(now=None):
@@ -226,15 +316,21 @@ async def tick(now=None):
     settle_pending(now)
     if _task is None or _task.done():
         _task = asyncio.create_task(dispatch(), name="integrity-timetable-dispatch")
+    from . import round_cards
+    round_cards.tick(now)
 
 
 async def stop():
-    global _task
+    global _task, _timetable_semaphore, _timetable_loop
     if _task and not _task.done():
         _task.cancel()
         await asyncio.gather(_task, return_exceptions=True)
     _task = None
+    from . import round_cards
+    await round_cards.stop()
     _reconciled.clear()
+    _timetable_semaphore = None
+    _timetable_loop = None
 
 
 def cancel_run(run_id):

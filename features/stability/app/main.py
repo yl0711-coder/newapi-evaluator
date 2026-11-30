@@ -88,7 +88,7 @@ class ScheduleInput(BaseModel):
         if not self.channel_ids and not self.targets:
             raise ValueError("请选择至少一个渠道")
         if self.plan_version in timetable.LEGACY_VERSIONS:
-            raise ValueError("旧定时套餐已停用，请使用 MT / Nerfed 十分钟采样")
+            raise ValueError("旧定时套餐已停用，请使用能力题双轨十分钟采样")
         if self.plan_version == layered.VERSION:
             self.layered_config = layered.validate_config(self.layered_config)
             if not self.targets:
@@ -194,7 +194,8 @@ async def meta() -> JSONResponse:
         "default_plan_version": timetable.VERSION,
         "layered_defaults": layered.DEFAULTS,
         "timetable_defaults": timetable.DEFAULTS,
-        "daily_limits": {"workday": 230, "weekend": 35, "canary_axis": 192, "inflight": 1},
+        "daily_limits": {"workday": 230, "weekend": 35, "canary_axis": 192,
+                         "inflight": timetable_executor.TIMETABLE_MAX_CONCURRENT_PROBES},
     })
 
 

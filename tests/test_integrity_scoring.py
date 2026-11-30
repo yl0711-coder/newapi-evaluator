@@ -10,6 +10,18 @@ from tests.integrity_fixtures import account_evidence
 
 
 class IntegrityScoringTests(unittest.TestCase):
+    def test_ability_answers_are_typed_and_transport_errors_take_priority(self):
+        import json
+        candy = get_strategy("ability-static")
+        def grade(n, r, s):
+            return project_observation(candy, "candy-anchor", {"text":json.dumps({"最少颗数":n,"圆形":r,"五角星形":s})})
+        self.assertTrue(grade(21,9,12)["correct"])
+        self.assertFalse(grade(21,12,9)["allocation_correct"])
+        self.assertFalse(grade(23,18,5)["count_correct"])
+        self.assertFalse(grade(True,9,12)["valid"])
+        self.assertEqual(project_observation(candy,"candy-anchor",{"text":"21"})["invalid_reason"], "answer_format")
+        self.assertFalse(project_observation(candy,"candy-anchor",{"status":"timeout"})["valid"])
+
     def test_bank_versions_request_ceiling_and_unlisted_model(self):
         daily, imported = get_strategy("modeltrace"), get_strategy("nerfed")
         self.assertEqual(len(load_bank(daily)["models"]), 17)

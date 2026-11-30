@@ -17,6 +17,14 @@ def validate_webhook(value):
 
 async def send_text(webhook, text, *, transport=None):
     payload = {"msg_type": "text", "content": {"text": text}}
+    await _send(webhook, payload, transport=transport)
+
+
+async def send_card(webhook, card, *, transport=None):
+    await _send(validate_webhook(webhook), {"msg_type": "interactive", "card": card}, transport=transport)
+
+
+async def _send(webhook, payload, *, transport):
     if len(json.dumps(payload, ensure_ascii=False).encode()) > 20_000:
         raise ValueError("feishu_message_too_large")
     async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False,

@@ -14,9 +14,10 @@ const upstream = http.createServer(async (req, res) => {
     const pieces = []; for await (const piece of req) pieces.push(piece);
     const body = JSON.parse(Buffer.concat(pieces)); calls++;
     assert.equal(req.url, '/v1/responses'); assert.equal(body.stream, false); assert.equal(body.store, false);
-    let answer = 'OK';
-    assert.equal(body.max_output_tokens, 2048);
-    if (body.max_output_tokens === 2048) answer = Array(331).fill('42').join(' ');
+    assert.equal(body.max_output_tokens, 4096);
+    const answer = JSON.stringify(JSON.stringify(body.input).includes('糖果')
+      ? {最少颗数:29,圆形:12,五角星形:17}
+      : {策略是否正确:true,加入下一项后乘积可能变小:false,整个数组一定最优:true,最优子数组一定唯一:false});
     res.writeHead(200, {'Content-Type': 'application/json'});
     res.end(JSON.stringify({status: 'completed', model: body.model, output: [{type: 'message', content: [{type: 'output_text', text: answer}]}], usage: {input_tokens: 10, output_tokens: 1}}));
   } finally {active--;}
@@ -33,29 +34,29 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
     const res = await fetch(base + url, body === undefined ? {} : {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     check(res.ok, `API ${url}: ${res.status}`); return res.json();
   }
-  const channel = await request('/api/registry/channels', {name: 'Synthetic timetable browser', base_url: `http://127.0.0.1:${upstream.address().port}/v1`, api_key: 'synthetic-timetable-browser-credential', multiplier: 2.5, status: 'online'});
+  const channel = await request('/api/registry/channels', {name: 'Synthetic timetable browser', base_url: `http://127.0.0.1:${upstream.address().port}/v1`, api_key: 'synthetic-timetable-browser-credential', multiplier: 2.5, scope:'GPT', status: 'online'});
   browser = await chromium.launch({headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || undefined});
   const page = await browser.newPage({viewport: {width: 1440, height: 1000}}), errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(base + '/stability/'); await page.locator('[data-view="schedules"]').click(); await page.locator('#new-schedule').click();
   await page.locator('#schedule-dialog').waitFor(); check(await page.locator('#schedule-pack').inputValue() === 'layered-integrity-v3', 'new plans default v3');
   check(await page.locator('#timetable-grid input:checked').count() === 48, 'default half-hour synchronized sampling');
-  check(await page.getByRole('checkbox', {name: 'MT / Nerfed 09:00', exact: true}).isChecked() && await page.getByRole('checkbox', {name: 'MT / Nerfed 09:30', exact: true}).isChecked(), 'default selects the hour and half hour');
-  check(!(await page.getByRole('checkbox', {name: 'MT / Nerfed 09:10', exact: true}).isChecked()), 'ten-minute points remain available but unselected');
+  check(await page.getByRole('checkbox', {name: '能力题双轨 09:00', exact: true}).isChecked() && await page.getByRole('checkbox', {name: '能力题双轨 09:30', exact: true}).isChecked(), 'default selects the hour and half hour');
+  check(!(await page.getByRole('checkbox', {name: '能力题双轨 09:10', exact: true}).isChecked()), 'ten-minute points remain available but unselected');
   await page.locator('#schedule-name').fill('Synthetic irregular timetable');
-  await page.getByRole('checkbox', {name: '选择公共渠道 Synthetic timetable browser · 通用 · 2.5x · #1 · 已上线', exact: true}).check(); await page.locator('#schedule-enabled').uncheck();
-  await until(async () => (await page.locator('#timetable-preview').innerText()).includes('首次 288 次'), 'default 288 initial requests per channel');
-  await page.getByRole('group', {name:'MT / Nerfed 同步采样时刻',exact:true}).getByRole('button', {name:'全选',exact:true}).click();
+  await page.locator('#channel-picker input[data-group]').check(); await page.locator('#schedule-enabled').uncheck();
+  await until(async () => (await page.locator('#timetable-preview').innerText()).includes('首次 96 次'), 'default 96 initial requests per channel');
+  await page.getByRole('group', {name:'能力题双轨同步采样时刻',exact:true}).getByRole('button', {name:'全选',exact:true}).click();
   check(await page.locator('#timetable-grid input:checked').count() === 144, 'explicit all selects the ten-minute grid');
-  await page.getByRole('group', {name:'MT / Nerfed 同步采样时刻',exact:true}).getByRole('button', {name:'恢复默认',exact:true}).click();
+  await page.getByRole('group', {name:'能力题双轨同步采样时刻',exact:true}).getByRole('button', {name:'恢复默认',exact:true}).click();
   check(await page.locator('#timetable-grid input:checked').count() === 48, 'restore defaults returns to half-hour sampling');
-  const clear = async () => page.getByRole('group', {name:'MT / Nerfed 同步采样时刻',exact:true}).getByRole('button', {name:'清空',exact:true}).click();
+  const clear = async () => page.getByRole('group', {name:'能力题双轨同步采样时刻',exact:true}).getByRole('button', {name:'清空',exact:true}).click();
   await clear();
   const wanted = ['09:10','09:20','09:50','11:00','14:30','16:40'];
-  for (const t of wanted) await page.getByRole('checkbox', {name:'MT / Nerfed '+t,exact:true}).check();
-  const key = page.getByRole('checkbox', {name:'MT / Nerfed 09:20',exact:true});
+  for (const t of wanted) await page.getByRole('checkbox', {name:'能力题双轨 '+t,exact:true}).check();
+  const key = page.getByRole('checkbox', {name:'能力题双轨 09:20',exact:true});
   await key.focus(); await key.press('Space'); check(!(await key.isChecked()),'keyboard clears synchronized point'); await key.press('Space');
-  await until(async () => (await page.locator('#timetable-preview').innerText()).includes('首次 36 次'),'six rounds use 36 initial requests');
+  await until(async () => (await page.locator('#timetable-preview').innerText()).includes('首次 12 次'),'six rounds use 12 initial requests');
   async function save() {const pending = page.waitForResponse(r => r.url() === base + '/stability/api/schedules' && r.request().method() === 'POST'); await page.locator('#schedule-form button[type=submit]').click(); const res = await pending; check(res.ok(), `schedule saves ${res.status()}`); await page.locator('#schedule-dialog').waitFor({state: 'hidden'}); return (await res.json()).id;}
   const id = await save();
   async function plan() {return (await request('/stability/api/schedules')).schedules.find(p => p.id === id);}
@@ -67,11 +68,11 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
   await clear(); await save(); saved=await plan();
   check(saved.layered_config.modeltrace_times.length===0 && saved.layered_config.nerfed_times.length===0,'both empty saved without defaults');
   await edit(); check(await page.locator('#timetable-grid input:checked').count()===0,'empty reopen unchanged');
-  for (const t of wanted) await page.getByRole('checkbox',{name:'MT / Nerfed '+t,exact:true}).check(); await save();
+  for (const t of wanted) await page.getByRole('checkbox',{name:'能力题双轨 '+t,exact:true}).check(); await save();
   check(calls === 0, 'editing and preview send no upstream requests');
   const driven = JSON.parse((await execFile(python, ['-B', 'scripts/integrity_browser_fixture.py', 'timetable', String(id)], {cwd: root, env, timeout: 120000, encoding: 'utf8'})).stdout);
-  check(driven.attempted === 36 && driven.status === 'completed', 'six MT and Nerfed rounds complete');
-  check(calls === 36 && peak === 1, 'exact graph requests and HTTP in-flight one');
+  check(driven.attempted === 12 && driven.status === 'completed', 'six MT and Nerfed rounds complete');
+  check(calls === 12 && peak === 1, 'exact graph requests and HTTP in-flight one');
   const current = (await request('/api/registry/channels')).channels.find(c => c.id === channel.id);
   const fields = Object.fromEntries(['name', 'base_url', 'scope', 'multiplier', 'note', 'enabled', 'version', 'protocol_profile', 'status'].map(k => [k, current[k]]));
   await request(`/api/registry/channels/${channel.id}`, {...fields, name: 'Renamed timetable browser', multiplier: 9, api_key: ''}, 'PUT');
@@ -111,7 +112,7 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
   await page.unroute(reportPattern, holdDateQuery);
   const table = page.locator('#timetable-report table'); check((await table.innerText()).includes('Synthetic timetable browser') && !(await table.innerText()).includes('Renamed timetable browser'), 'report retains sampled channel name');
   check(await table.evaluate(e => e.classList.contains('timetable-overview')), 'time overview is the default report');
-  check((await table.innerText()).includes('无法判定') && !(await table.innerText()).includes('/192'), 'report shows conservative conclusions');
+  check((await table.innerText()).includes('糖果题答错') && !(await table.innerText()).includes('/192'), 'report shows conservative conclusions');
   check((await table.innerText()).includes('+08:00') && (await table.innerText()).includes('Asia/Shanghai'), 'planned and actual periods include timezone');
   check(await table.locator('details[open]').count() === 0, 'technical metrics collapsed');
   const recordIds = async () => page.locator('#timetable-report [data-record]').evaluateAll(nodes => nodes.map(e => e.dataset.record).sort());
@@ -119,6 +120,7 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
   await page.getByRole('button', {name: '明细表', exact: true}).click();
   check(JSON.stringify(await recordIds()) === JSON.stringify(realIds), 'detail and overview use every identical real record');
   check((await table.innerText()).includes('结论') && !(await table.innerText()).includes('probability'), 'detail shows conclusions without technical scores');
+  check((await table.innerText()).includes('糖果数不为 21（回答 29）'), 'detail shows the sampled candy count');
   await page.screenshot({path: path.join(data, 'timetable-detail-1440.png'), fullPage: true});
   await page.getByRole('button', {name: '时间总览', exact: true}).click();
   await page.locator('#report-channel').selectOption(String(channel.id)); await page.locator('#report-anomalies').check();
@@ -131,7 +133,7 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
   check(await page.locator('#report-demo-note').isVisible() && (await page.locator('#report-demo-note').innerText()).includes('合成演示数据，不代表真实检测'), 'demo is conspicuously synthetic');
   check(await table.locator('thead th').count() === 4 && await table.locator('tbody tr').count() === 6, 'demo matrix has one column per channel and row per time');
   const demoText = await table.innerText();
-  for (const label of ['更接近 Astra', '更接近 gpt-6-sol', '无法判定：MT 与 Nerfed 结果不一致', '无法判定：采样尚未完成']) check(demoText.includes(label), `demo covers ${label}`);
+  for (const label of ['两题通过', '算法策略题答错', '糖果题答错', '无法判定：采样尚未完成']) check(demoText.includes(label), `demo covers ${label}`);
   check(await page.evaluate(() => {
     const source = window.timetableDemoReport().rows[0];
     const make = patch => ({...source, ...patch, canary: null});
@@ -142,9 +144,9 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
     const missing = make({method_multipliers: {}, channel_multiplier: null, multiplier_basis: basis});
     const legacy = make({method_multipliers: {canary: 3, modeltrace: 2}, channel_multiplier: null, multiplier_basis: basis});
     const overview = render([different], 'overview'), detail = render([different], 'detail');
-    return overview.includes('ModelTrace: 2.5x') && overview.includes('Nerfed: 9x') && overview.includes(basis)
-      && detail.includes('ModelTrace: 2.5x') && detail.includes('Nerfed: 9x') && detail.includes(basis)
-      && render([equal], 'overview').includes('倍率 2.5x') && !render([equal], 'overview').includes('ModelTrace:')
+    return overview.includes('糖果题: 2.5x') && overview.includes('算法策略题: 9x') && overview.includes(basis)
+      && detail.includes('糖果题: 2.5x') && detail.includes('算法策略题: 9x') && detail.includes(basis)
+      && render([equal], 'overview').includes('倍率 2.5x') && !render([equal], 'overview').includes('糖果题:')
       && render([missing], 'detail').includes('倍率 未记录')
       && render([legacy], 'overview').includes('Canary: 3x') && render([legacy], 'overview').includes('ModelTrace: 2x');
   }), 'multiplier report distinguishes methods, basis, equal/missing and legacy values in both views');
@@ -178,13 +180,13 @@ async function until(fn, message, timeout = 30000) {const end = performance.now(
   await page.locator('#refresh-runs').click();
   await until(async () => !(await page.locator('#report-demo-note').isVisible()) && (await page.locator('#report-counts').innerText()).startsWith('共 6 行'), 'exit demo restores real date and filters');
   check(await page.locator('#report-channel').inputValue() === String(channel.id) && await page.locator('#report-anomalies').isChecked(), 'exit restores real filter selection');
-  check((await request('/stability/api/schedules')).schedules.length === savedPlans && calls === 36, 'demo creates no plans and sends no upstream requests');
+  check((await request('/stability/api/schedules')).schedules.length === savedPlans && calls === 12, 'demo creates no plans and sends no upstream requests');
   await page.getByRole('button', {name: '时间总览', exact: true}).click();
   await page.screenshot({path: path.join(data, 'timetable-overview-1440.png'), fullPage: true});
   await page.goto(base + `/stability/?run=${driven.run_id}`); await page.locator('#run-dialog').waitFor();
   const download = page.waitForEvent('download'); await page.getByRole('link', {name: '导出 JSON', exact: true}).click(); await (await download).saveAs(path.join(data, 'synthetic-timetable-export.json'));
   const exported = JSON.parse(fs.readFileSync(path.join(data, 'synthetic-timetable-export.json')));
-  check(exported.slots.length===12 && exported.slots.every(s=>['modeltrace','nerfed'].includes(s.method) && s.summary.attempted===3), 'export retains both method denominators');
+  check(exported.slots.length===12 && exported.slots.every(s=>['modeltrace','nerfed'].includes(s.method) && s.summary.attempted===1), 'export retains both method denominators');
   check(!JSON.stringify(exported).includes('synthetic-timetable-browser-credential'), 'export excludes credential');
   for (const width of [390, 900, 1440]) {await page.setViewportSize({width, height: 1000}); check(!(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 2)), `page fits ${width}`); await page.screenshot({path: path.join(data, `timetable-report-${width}.png`), fullPage: true});}
   await page.locator('[data-close="run-dialog"]').click(); await edit();

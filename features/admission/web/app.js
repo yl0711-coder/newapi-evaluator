@@ -1,4 +1,20 @@
 const $ = id => document.getElementById(id);
+async function loadCacheAcceptance() {
+  const target = $('cache-acceptance-modes');
+  if (!target) return;
+  try {
+    const meta = await fetch('./api/cache-acceptance/meta').then(response => response.json());
+    target.replaceChildren(...Object.entries(meta.modes).map(([mode, plan]) => {
+      const card = document.createElement('article'); card.className = 'panel';
+      const title = {quick:'快筛', formal:'正式验收', fixed_account:'固定账号复测'}[mode] || mode;
+      card.append(Object.assign(document.createElement('h3'), {textContent:title}),
+        Object.assign(document.createElement('p'), {textContent:`候选 ${plan.candidate_requests} 笔 · 参照 ${plan.reference_requests} 笔 · 续接间隔 ${plan.interval_seconds} 秒`}));
+      return card;
+    }));
+    $('cache-acceptance-status').textContent = '原生 Responses · stream=true · store=false · 默认 Mock';
+  } catch (_) { $('cache-acceptance-status').textContent = '验收配置暂不可用'; }
+}
+loadCacheAcceptance();
 const names = {candidate:'候选端', reference:'参照端'};
 const statusNames = {completed:'正常返回',truncated:'输出截断',unrecognized:'流格式不兼容',empty:'空响应',error:'请求异常',missing:'缺少数据',upstream_error:'上游生成失败',protocol_error:'流协议异常',incomplete_stream:'流未完整结束',incomplete_response:'回答未完成',refused:'上游拒答'};
 const reportStatus = {completed:'已完成',canceled:'已停止，未完成快照',failed:'未完成快照',running:'进行中快照'};

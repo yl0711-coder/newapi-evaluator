@@ -195,6 +195,13 @@ def project_observation(manifest: StrategyManifest, probe_id: str, raw: Mapping)
         if answer is None:
             reason = reason or "unparseable_answer"
         observation["correct"] = None if reason else answer == str(probe.expected).strip()
+    elif manifest.strategy_id.startswith("ability"):
+        from .ability import grade
+        if reason is None:
+            observation.update(grade(probe_id, text))
+            reason = observation.get("invalid_reason")
+        else:
+            observation["correct"] = None
     elif manifest.strategy_id == "traceone":
         from .traceone import parse_grid_response
         parsed = parse_grid_response(text) if reason is None else parse_grid_response("")
@@ -234,7 +241,9 @@ def _observations(manifest: StrategyManifest, outputs: Sequence[Mapping]) -> lis
     observations, seen = [], set()
     for index, output in enumerate(outputs):
         probe_id = output.get("probe_id", output.get("item_id"))
-        if probe_id is None and manifest.strategy_id in {"modeltrace", "nerfed", "nerfed-api"}:
+        if probe_id is None and manifest.strategy_id in {
+                "modeltrace", "nerfed", "nerfed-api", "canary", "traceone", "hlwy", "kbf",
+                "ability-static", "ability-structured", "ability"}:
             probe_id = manifest.probes[index].probe_id
         if probe_id in seen:
             raise ValueError("duplicate probe observation")
@@ -266,7 +275,7 @@ def _observations(manifest: StrategyManifest, outputs: Sequence[Mapping]) -> lis
                         raise ValueError("invalid projected expected count")
                     if output["valid"] and len(numbers) < max(80, math.ceil(expected_count * 0.55)):
                         raise ValueError("insufficient projected numbers")
-            elif manifest.strategy_id in {"canary", "kbf"}:
+            elif manifest.strategy_id == "canary" or manifest.strategy_id.startswith("ability") or manifest.strategy_id == "kbf":
                 if output.get("correct") is not None and type(output["correct"]) is not bool:
                     raise ValueError("invalid projected outcome")
                 if output["valid"] and type(output.get("correct")) is not bool:
