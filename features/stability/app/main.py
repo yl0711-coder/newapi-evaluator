@@ -37,10 +37,23 @@ class ChannelInput(BaseModel):
 
 class TargetInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    registry_channel_id: int = Field(ge=1, strict=True)
+    registry_channel_id: int | None = Field(default=None, ge=1, strict=True)
+    registry_group_id: int | None = Field(default=None, ge=1, strict=True)
     model: str = Field(min_length=1, max_length=160)
+    model_family: str | None = Field(default=None, min_length=1, max_length=40)
     protocol: Literal["openai", "anthropic", "responses"]
     model_id: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def normalize_group_identity(self):
+        if self.registry_group_id is not None and self.registry_channel_id is not None and self.registry_group_id != self.registry_channel_id:
+            raise ValueError("倍率分组标识不一致")
+        group_id = self.registry_group_id or self.registry_channel_id
+        if group_id is None:
+            raise ValueError("请选择倍率分组")
+        self.registry_group_id = group_id
+        self.registry_channel_id = group_id
+        return self
 
 
 class ScheduleInput(BaseModel):
@@ -49,7 +62,7 @@ class ScheduleInput(BaseModel):
     daily_times: str = Field(min_length=1, max_length=200)
     timezone: str = Field(default=TIMEZONE, min_length=1, max_length=80)
     channel_ids: list[int] = Field(default_factory=list, max_length=100)
-    targets: list[TargetInput] = Field(default_factory=list, max_length=15)
+    targets: list[TargetInput] = Field(default_factory=list, max_length=2000)
     plan_version: Literal["ins-v2", "layered-integrity-v1", "layered-integrity-v2", "layered-integrity-v3"] | None = None
     layered_config: dict = Field(default_factory=dict)
     rounds: int = Field(default=3, ge=1, le=10)
@@ -75,15 +88,16 @@ class ScheduleInput(BaseModel):
         if not self.channel_ids and not self.targets:
             raise ValueError("请选择至少一个渠道")
         if self.plan_version in timetable.LEGACY_VERSIONS:
-            raise ValueError("旧定时套餐已停用，请使用 MT / Nerfed 十分钟采样")
+            raise ValueError("旧定时套餐已停用，请使用能力题双轨十分钟采样")
         if self.plan_version == layered.VERSION:
             self.layered_config = layered.validate_config(self.layered_config)
             if not self.targets:
                 raise ValueError("分层计划需要显式 Registry/model/protocol 目标")
             ids = {t.registry_channel_id for t in self.targets}
-            if len(ids) > 5:
-                raise ValueError("分层计划最多五个公共渠道")
+            if len(ids) > 500:
+                raise ValueError("分层计划最多五百个公共渠道")
             self.layered_config["registry_channel_ids"] = sorted(ids)
+            self.layered_config["group_ids"] = sorted(ids)
             for channel_id in ids:
                 selected = {(t.model, t.protocol) for t in self.targets if t.registry_channel_id == channel_id}
                 required = {(self.layered_config[k + "_model"], self.layered_config[k + "_protocol"]) for k in ("health", "astra", "sol")}
@@ -92,13 +106,18 @@ class ScheduleInput(BaseModel):
         elif self.plan_version == timetable.VERSION:
             self.layered_config = timetable.validate_config(self.layered_config)
             if not self.targets or self.channel_ids:
-                raise ValueError("十分钟计划需要显式 Registry / Astra / Responses 目标")
+                raise ValueError("十分钟计划需要显式 Registry / 模型 / 协议目标")
             ids = {t.registry_channel_id for t in self.targets}
-            if len(ids) > 5 or len(ids) != len(self.targets):
-                raise ValueError("十分钟计划须选择一至五条不重复的渠道")
-            if any((t.model, t.protocol) != ("gpt-6-astra", "responses") for t in self.targets):
-                raise ValueError("十分钟计划固定 Astra / Responses")
+            if len(ids) > 500 or len(self.targets) != len({(t.registry_channel_id, t.model, t.protocol) for t in self.targets}):
+                raise ValueError("十分钟计划的渠道与模型协议目标不能重复，渠道最多五百条")
+            for target in self.targets:
+                expected_protocol = required_protocol(target.model)
+                if expected_protocol and target.protocol != expected_protocol:
+                    raise ValueError(f"模型 {target.model} 必须使用 {expected_protocol} 协议")
+                if target.protocol == "anthropic":
+                    raise ValueError("十分钟计划固定 low 推理档；当前 Messages 适配器不支持该参数，不能创建此目标")
             self.layered_config["registry_channel_ids"] = sorted(ids)
+            self.layered_config["group_ids"] = sorted(ids)
         return self
 
 
@@ -159,7 +178,7 @@ async def health() -> JSONResponse:
     scheduler_status = scheduler.status()
     scheduled_status = integrity.executor_status()
     database_ok = storage.health()
-    state = "ok" if database_ok and scheduler_status["running"] else "degraded"
+    state = "ok" if database_ok and scheduler_status["healthy"] else "degraded"
     return JSONResponse({"status": state, "database": database_ok, "scheduler": scheduler_status,
                          "scheduled_integrity_executor": scheduled_status,
                          "layered_executor": scheduled_status})
@@ -177,7 +196,8 @@ async def meta() -> JSONResponse:
         "default_plan_version": timetable.VERSION,
         "layered_defaults": layered.DEFAULTS,
         "timetable_defaults": timetable.DEFAULTS,
-        "daily_limits": {"workday": 230, "weekend": 35, "canary_axis": 192, "inflight": 1},
+        "daily_limits": {"workday": 230, "weekend": 35, "canary_axis": 192,
+                         "inflight": timetable_executor.TIMETABLE_MAX_CONCURRENT_PROBES},
     })
 
 
@@ -264,7 +284,9 @@ async def save_schedule(body: ScheduleInput) -> JSONResponse:
 async def preview_timetable(body: ScheduleInput) -> JSONResponse:
     if body.plan_version != timetable.VERSION:
         raise HTTPException(status_code=400, detail="仅十分钟计划支持本预览")
-    return JSONResponse(timetable.preview(body.layered_config, body.timezone))
+    config = dict(body.layered_config)
+    config["target_bindings"] = {f"{t.registry_channel_id}:{t.model}:{t.protocol}": {} for t in body.targets}
+    return JSONResponse(timetable.preview(config, body.timezone))
 
 
 @app.get("/api/timetable/report")

@@ -1,9 +1,26 @@
 const $ = id => document.getElementById(id);
+async function loadCacheAcceptance() {
+  const target = $('cache-acceptance-modes');
+  if (!target) return;
+  try {
+    const meta = await fetch('./api/cache-acceptance/meta').then(response => response.json());
+    target.replaceChildren(...Object.entries(meta.modes).map(([mode, plan]) => {
+      const card = document.createElement('article'); card.className = 'panel';
+      const title = {quick:'快筛', formal:'正式验收', fixed_account:'固定账号复测'}[mode] || mode;
+      card.append(Object.assign(document.createElement('h3'), {textContent:title}),
+        Object.assign(document.createElement('p'), {textContent:`候选 ${plan.candidate_requests} 笔 · 参照 ${plan.reference_requests} 笔 · 续接间隔 ${plan.interval_seconds} 秒`}));
+      return card;
+    }));
+    $('cache-acceptance-status').textContent = '原生 Responses · stream=true · store=false · 仅评估已采集证据，不会发起请求';
+  } catch (_) { $('cache-acceptance-status').textContent = '验收配置暂不可用'; }
+}
+loadCacheAcceptance();
 const names = {candidate:'候选端', reference:'参照端'};
 const statusNames = {completed:'正常返回',truncated:'输出截断',unrecognized:'流格式不兼容',empty:'空响应',error:'请求异常',missing:'缺少数据',upstream_error:'上游生成失败',protocol_error:'流协议异常',incomplete_stream:'流未完整结束',incomplete_response:'回答未完成',refused:'上游拒答'};
 const reportStatus = {completed:'已完成',canceled:'已停止，未完成快照',failed:'未完成快照',running:'进行中快照'};
 statusNames.unknown = '结果未知，未重发';
-let metadata, references = [], report = null, selectedJobId = null, queueGeneration = 0;
+let presets = [], sharedModels = new Map();
+let references = [], report = null, selectedJobId = null, queueGeneration = 0;
 let renderedReport = '';
 const jobStatus = {queued:'等待测试',running:'测试进行中',waiting_credentials:'等待补充临时 Key',succeeded:'已完成',completed:'已完成',failed:'未完成',cancelled:'已停止',canceled:'已停止'};
 const duration = value => Number.isFinite(value) ? `${(value / 1000).toFixed(2)} 秒` : '不可用';
@@ -49,8 +66,33 @@ function showReference() {
   schedulePrecheck();
 }
 
+async function loadSharedModels() {
+  const refresh = $('refresh-shared-models');
+  const status = $('shared-model-status');
+  refresh.disabled = true;
+  try {
+    const {models} = await Workbench.api('/api/model-coverage/models');
+    const supported = new Set([...$('candidate-protocol').options].map(option => option.value));
+    const group = $('shared-model-options');
+    const selected = $('preset').value;
+    sharedModels = new Map(models.filter(item => supported.has(item.protocol) &&
+      !presets.some(preset => preset.model === item.model && preset.protocol === item.protocol)
+    ).map(item => [`catalog:${item.id}`, item]));
+    group.replaceChildren(...[...sharedModels].map(([id, item]) =>
+      new Option(`${item.family} · ${item.label}（${item.model}）`, id)));
+    group.hidden = sharedModels.size === 0;
+    $('preset').value = sharedModels.has(selected) || presets.some(item => item.id === selected) ? selected : '';
+    status.textContent = '';
+  } catch {
+    status.textContent = '共用模型读取失败，请刷新重试。';
+  } finally {
+    refresh.disabled = false;
+  }
+}
+
 function applyPreset() {
-  const preset = metadata.presets.find(item => item.id === $('preset').value);
+  const selected = $('preset').value;
+  const preset = sharedModels.get(selected) ?? presets.find(item => item.id === selected);
   if (!preset) return;
   for (const side of Object.keys(names)) {
     $(`${side}-model`).value = preset.model;
@@ -63,18 +105,21 @@ function syncModelPolicy() {
   let fixed = false;
   for (const side of Object.keys(names)) {
     const model = $(`${side}-model`).value.trim();
-    const required = metadata.presets.find(item => item.model === model)?.required_protocol;
+    const required = presets.find(item => item.model === model)?.required_protocol;
     const selector = $(`${side}-protocol`);
     selector.disabled = Boolean(required);
     if (required) { selector.value = required; fixed = true; }
   }
   $('model-policy').hidden = !fixed;
-  const policy = metadata.presets.find(item => item.required_protocol);
+  const policy = presets.find(item => item.required_protocol);
   $('model-policy').textContent = policy ? `${policy.label} 固定使用 Responses，推理强度 ${policy.reasoning_effort}，每题最多 ${policy.max_output_tokens} 个输出 Token（含推理）。双端使用相同设置。` : '';
   schedulePrecheck();
 }
 
-function responsesMetrics(value) {
+function generationMetrics(value) {
+  if (value.request_protocol === 'gemini') {
+    return [['请求协议','Gemini 原生'],['最大输出 Token',value.max_output_tokens ?? '未提供'],['输入 Token',value.input_tokens ?? '未提供'],['推理 Token',value.reasoning_tokens ?? '未提供'],['结束原因',value.finish_reason || '未收到']];
+  }
   if (value.request_protocol !== 'responses') return [];
   return [['请求协议','Responses'],['最大输出 Token（含推理）',value.max_output_tokens ?? '未提供'],['推理强度',value.reasoning_effort || '上游默认'],['输入 Token',value.input_tokens ?? '未提供'],['推理 Token',value.reasoning_tokens ?? '未提供'],['响应状态',value.response_status || '未收到']];
 }
@@ -232,7 +277,7 @@ function renderTechnicalEvidence() {
       block.dataset.side = side;
       const metrics = Workbench.node('details','','evidence-block');
       const grid = Workbench.node('div','','metric-grid');
-      grid.append(metric('首次可见输出',duration(measurement.ttft_ms)),metric('首次答案正文',duration(measurement.first_answer_ms)),metric('完整响应',duration(measurement.total_ms)),metric('Token/s',measurement.speed_data_valid ? measurement.tokens_per_second : '不可用'),metric('速度数据',measurement.speed_data_valid ? '有效' : measurement.speed_invalid_reason || '不可用'),metric('输出 Token',Number.isFinite(measurement.output_tokens) ? measurement.output_tokens : '未提供'),metric('最大输出停顿',duration(measurement.maximum_output_pause_ms)),metric('启动偏差',duration(pair.start_skew_ms)),metric('异常分类',measurement.error_category || '无'),metric('响应模型',measurement.actual_model || '未提供'),metric('上游请求 ID',measurement.upstream_request_id || '未提供'),metric('系统指纹',measurement.system_fingerprint || '未提供'),metric('响应格式',measurement.response_format || '未识别'), ...responsesMetrics(measurement).map(([label,value]) => metric(label,String(value))), ...cacheMetrics(measurement).map(([label,value]) => metric(label,String(value))));
+      grid.append(metric('首次可见输出',duration(measurement.ttft_ms)),metric('首次答案正文',duration(measurement.first_answer_ms)),metric('完整响应',duration(measurement.total_ms)),metric('Token/s',measurement.speed_data_valid ? measurement.tokens_per_second : '不可用'),metric('速度数据',measurement.speed_data_valid ? '有效' : measurement.speed_invalid_reason || '不可用'),metric('输出 Token',Number.isFinite(measurement.output_tokens) ? measurement.output_tokens : '未提供'),metric('最大输出停顿',duration(measurement.maximum_output_pause_ms)),metric('启动偏差',duration(pair.start_skew_ms)),metric('异常分类',measurement.error_category || '无'),metric('响应模型',measurement.actual_model || '未提供'),metric('上游请求 ID',measurement.upstream_request_id || '未提供'),metric('系统指纹',measurement.system_fingerprint || '未提供'),metric('响应格式',measurement.response_format || '未识别'), ...generationMetrics(measurement).map(([label,value]) => metric(label,String(value))), ...cacheMetrics(measurement).map(([label,value]) => metric(label,String(value))));
       metrics.append(Workbench.node('summary','技术指标'),grid);
       const answerBox = Workbench.node('details','','evidence-block answer-response'); answerBox.open = Boolean(response.content); answerBox.append(Workbench.node('summary','最终回答原文'),Workbench.node('pre',response.content ?? ''));
       const reasoningBox = Workbench.node('details','','evidence-block'); const reasoning = Workbench.node('pre',response.reasoning || '上游未提供独立推理字段',response.reasoning ? '' : 'empty-reasoning'); reasoningBox.append(Workbench.node('summary','上游返回的推理内容'),reasoning);
@@ -296,7 +341,7 @@ function reportHtml(source, technical) {
     details = (source.pairs || []).map(pair=>`<details${Object.keys(names).some(side=>hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {})) ? ' open' : ''}><summary>${escapeHtml(`第 ${pair.round} 轮 · ${pair.title} · ${pair.round_role === 'warmup' ? '预热' : '有效评测'}`)}</summary><div class="two">${Object.keys(names).map(side=>{
       const key = `${pair.round}:${pair.question_id}:${side}`, response = responses.get(key) || {}, measurement = measurements.get(key) || {};
       const speed = measurement.speed_data_valid ? measurement.tokens_per_second : `不可用${measurement.speed_invalid_reason ? `（${measurement.speed_invalid_reason}）` : ''}`;
-      return `<section><h3>${escapeHtml(names[side] + " · " + endpointText(source[side]))}</h3><p class="endpoint-status">状态：${escapeHtml(responseStatus(measurement))}</p>${measurement.upstream_error_message ? `<p class="upstream-error-message">上游错误信息：${escapeHtml(measurement.upstream_error_message)}</p>` : ''}${measurement.upstream_error_truncated ? '<p class="notice upstream-error-truncated">上游错误字段超过保存预算，已截断。</p>' : ''}<h4>渠道原始响应</h4>${response.raw_response_truncated ? '<p class="notice raw-truncated">原始响应超过保存预算，仅保留开头和结尾，中间已省略（最多 16 KiB）。</p>' : ''}<pre class="raw-response-body">${preHtml(response.raw_response ?? '')}</pre><h4>最终回答原文</h4><pre class="answer-response-body">${preHtml(response.content ?? '')}</pre><h4>上游返回的推理内容</h4><pre>${escapeHtml(response.reasoning || '上游未提供独立推理字段')}</pre><p>首次可见输出：${escapeHtml(duration(measurement.ttft_ms))}；首次答案正文：${escapeHtml(duration(measurement.first_answer_ms))}；完整响应：${escapeHtml(duration(measurement.total_ms))}；Token/s：${escapeHtml(speed)}</p>${(measurement.request_protocol === 'responses' ? [['实际输出 Token',measurement.output_tokens ?? '未提供'], ...responsesMetrics(measurement)] : []).concat(cacheMetrics(measurement)).map(([label,value]) => `<p>${escapeHtml(label)}：${escapeHtml(value)}</p>`).join('')}${measurement.error ? `<details class="local-diagnostic"><summary>检测诊断（本地记录）</summary><pre>${escapeHtml(measurement.error)}</pre></details>` : ''}</section>`;
+      return `<section><h3>${escapeHtml(names[side] + " · " + endpointText(source[side]))}</h3><p class="endpoint-status">状态：${escapeHtml(responseStatus(measurement))}</p>${measurement.upstream_error_message ? `<p class="upstream-error-message">上游错误信息：${escapeHtml(measurement.upstream_error_message)}</p>` : ''}${measurement.upstream_error_truncated ? '<p class="notice upstream-error-truncated">上游错误字段超过保存预算，已截断。</p>' : ''}<h4>渠道原始响应</h4>${response.raw_response_truncated ? '<p class="notice raw-truncated">原始响应超过保存预算，仅保留开头和结尾，中间已省略（最多 16 KiB）。</p>' : ''}<pre class="raw-response-body">${preHtml(response.raw_response ?? '')}</pre><h4>最终回答原文</h4><pre class="answer-response-body">${preHtml(response.content ?? '')}</pre><h4>上游返回的推理内容</h4><pre>${escapeHtml(response.reasoning || '上游未提供独立推理字段')}</pre><p>首次可见输出：${escapeHtml(duration(measurement.ttft_ms))}；首次答案正文：${escapeHtml(duration(measurement.first_answer_ms))}；完整响应：${escapeHtml(duration(measurement.total_ms))}；Token/s：${escapeHtml(speed)}</p>${(['responses', 'gemini'].includes(measurement.request_protocol) ? [['实际输出 Token',measurement.output_tokens ?? '未提供'], ...generationMetrics(measurement)] : []).concat(cacheMetrics(measurement)).map(([label,value]) => `<p>${escapeHtml(label)}：${escapeHtml(value)}</p>`).join('')}${measurement.error ? `<details class="local-diagnostic"><summary>检测诊断（本地记录）</summary><pre>${escapeHtml(measurement.error)}</pre></details>` : ''}</section>`;
     }).join('')}</div></details>`).join('');
   }
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>准入测试报告</title><style>*{box-sizing:border-box}body{max-width:1100px;margin:32px auto;padding:20px;font:16px/1.6 sans-serif;color:#172c29;overflow-wrap:anywhere}.headline{padding:18px;background:#e5eee7;border-left:5px solid #0a675d}.cards,.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.cards{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}section,.card{min-width:0}.card,details{border:1px solid #d7ded5;border-radius:8px;padding:14px;margin:12px 0}.card small,.card strong{display:block}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #d7ded5;text-align:left}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5ef;padding:12px}.notice{padding:10px;background:#f7f0df}.upstream-error-message{max-height:160px;overflow:auto;white-space:pre-wrap}@media(max-width:700px){.cards,.two{grid-template-columns:1fr}}</style><h1>准入测试报告</h1><p>候选：${escapeHtml(endpointText(source.candidate))}<br>参照：${escapeHtml(endpointText(source.reference))}</p><p>${escapeHtml(evidence.coverage_complete ? "完整报告" : "未完成快照：仅包含当前已记录证据")}</p><p>${escapeHtml(source.created_at)} · ${escapeHtml(reportStatus[source.status] || source.status)}</p><div class="headline"><h2>${escapeHtml(summary.overall?.label || '证据不足')}</h2><p>能力由人员阅读逐题回答后判断，系统不自动给出准入决定。</p></div>${tokenSection}<div class="cards">${cards}</div><ul>${explanations.map(item=>`<li>${escapeHtml(item)}</li>`).join('')}</ul><h2>逐题摘要</h2><table><thead><tr><th>题目</th><th>异常归因</th><th>速度</th><th>能力</th></tr></thead><tbody>${pairRows}</tbody></table>${details}</html>`;
@@ -410,9 +455,18 @@ for (const side of Object.keys(names)) $(`${side}-model`).addEventListener('inpu
 for (const side of Object.keys(names)) $(`${side}-protocol`).addEventListener('change',schedulePrecheck);
 $('stop').addEventListener('click',async()=>{ const id=$('stop').dataset.jobId; if(!id || $('stop').hidden)return; try{await Workbench.api(`./api/jobs/${encodeURIComponent(id)}/cancel`,{method:'POST'});await loadQueue();}catch(error){$('error').textContent=error.message;} });
 $('refresh-queue').addEventListener('click',()=>pollQueue()); $('preset').addEventListener('change',applyPreset); $('reference-id').addEventListener('change',showReference); $('pair-filter').addEventListener('change',applyPairFilter);
+$('refresh-shared-models').addEventListener('click',loadSharedModels);
 $('refresh-reference').addEventListener('click',()=>loadReferences().catch(error=>$('error').textContent=error.message)); $('refresh-reports').addEventListener('click',()=>loadReportHistory().catch(error=>$('error').textContent=error.message));
 $('export-json').addEventListener('click',()=>report&&Workbench.download(report,exportFilename(report,'technical','json')));
 $('export-html').addEventListener('click',async()=>{ if(!report)return; const snapshot=report; try{const source=snapshot.id?await Workbench.api(`./api/reports/${snapshot.id}/ordinary`):ordinaryPayload(snapshot);Workbench.download(reportHtml(source,false),exportFilename(snapshot,'summary','html'),'text/html');}catch(error){$('error').textContent=error.message;} });
 $('export-technical-html').addEventListener('click',()=>report&&Workbench.download(reportHtml(report,true),exportFilename(report,'technical','html'),'text/html'));
 
-(async()=>{ metadata=await Workbench.api('./api/meta'); $('preset').replaceChildren(new Option('手动填写模型','')); for(const preset of metadata.presets)$('preset').append(new Option(`${preset.provider} · ${preset.label}`,preset.id)); await Promise.all([loadReferences(),loadReportHistory()]); await loadQueue(); setInterval(pollQueue,1500); })().catch(error=>{$('error').textContent=error.message;});
+(async()=>{
+  ({presets} = await Workbench.api('./api/meta'));
+  $('builtin-model-options').replaceChildren(...presets.map(preset =>
+    new Option(`${preset.provider} · ${preset.label}`, preset.id)));
+  syncModelPolicy();
+  await Promise.all([loadSharedModels(),loadReferences(),loadReportHistory()]);
+  await loadQueue();
+  setInterval(pollQueue,1500);
+})().catch(error=>{$('error').textContent=error.message;});

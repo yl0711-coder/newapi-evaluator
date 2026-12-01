@@ -72,9 +72,9 @@ def slot_summary(slot, job, manifest, config, target):
     outputs = [{**r, "probe_id": r.get("probe_id", r.get("request_id"))} for r in job.get("results", [])]
     attempted = job["consumed"]["requests"]
     unknown = job["consumed"]["unknown_requests"]
-    baseline = layered.get_baseline(config["baseline_id"]) if config.get("baseline_id") and slot["method"] == "canary" else None
+    baseline = layered.get_baseline(config["baseline_id"]) if config.get("baseline_id") and slot["method"] in {"canary", "modeltrace", "nerfed"} else None
     score = score_strategy(manifest, outputs, expected_model=slot["model"],
-                           baseline=baseline if slot["method"] == "canary" else None,
+                           baseline=baseline if slot["method"] in {"canary", "modeltrace", "nerfed"} else None,
                            conditions=conditions(slot, manifest, config, target))
     valid = sum(bool(r.get("valid")) for r in outputs)
     planned = len(manifest.probes)
@@ -99,7 +99,7 @@ def publish_slot(slot, job):
         final = "partially_completed"
     layered.update_slot(slot["slot_key"], final, reason=job["reason"], summary=summary,
                         job_id=job["job_id"], target=job["target_snapshot"])
-    if final == "completed" and slot["method"] in {"traceone", "modeltrace"}:
+    if final == "completed" and slot["method"] == "traceone":
         incident = layered.record_incident({**slot, "status": final, "summary": summary}, summary["score"], config)
         if incident:
             summary["incident_id"] = incident
@@ -243,8 +243,10 @@ async def tick(now=None):
 def executor_status():
     """Scheduled sampling follows plan controls, independent of active reviews."""
     from . import scheduler
+    from . import timetable_executor
     return {"enabled": True, "running": scheduler.status()["running"],
-            "mode": "live", "trigger": "enabled_schedule"}
+            "mode": "live", "trigger": "enabled_schedule",
+            "timetable_max_concurrent_probes": timetable_executor.TIMETABLE_MAX_CONCURRENT_PROBES}
 
 
 async def stop():
@@ -268,4 +270,4 @@ def cancel_run(run_id):
 
 
 def resume_run(run_id):
-    raise ValueError("旧定时任务已停用，请使用 MT / Nerfed 新计划")
+    raise ValueError("旧定时任务已停用，请使用能力题双轨新计划")

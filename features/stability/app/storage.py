@@ -356,7 +356,18 @@ def save_schedule_targets(data: dict[str, Any], targets: list[dict[str, Any]]) -
     from features.integrity.execution import resolve_registry_target
     from features.integrity.durable import IntegrityStore
     from . import timetable
-    Catalog(registry)
+    catalog = Catalog(registry)
+    catalog_models = {row["model"]: row for row in catalog.models()}
+    if data.get("plan_version") == timetable.VERSION:
+        family_targets = {}
+        for selected in targets:
+            model = model_name(selected["model"])
+            catalog_row = catalog_models.get(model)
+            if catalog_row is None:
+                continue
+            family_targets.setdefault(catalog_row["family"], set()).add((model, selected["protocol"]))
+        if any(len(values) > 1 for values in family_targets.values()):
+            raise ValueError("同一模型家族的定时测试只能选择一个统一模型")
     IntegrityStore(registry)
     timetable.init_tables(registry)
     with registry.connect() as guard, cursor() as cur:
@@ -364,15 +375,23 @@ def save_schedule_targets(data: dict[str, Any], targets: list[dict[str, Any]]) -
         cur.execute("BEGIN IMMEDIATE")
         ids = []
         target_bindings = {}
+        target_meta = {}
         for selected in targets:
             registry_id = int(selected["registry_channel_id"])
             registry.resolve(registry_id)
             model = model_name(selected["model"])
             protocol = selected["protocol"]
             validate_protocol(protocol, model)
+            catalog_row = catalog_models.get(model)
+            if selected.get("model_family") and catalog_row and selected["model_family"] != catalog_row.get("family"):
+                raise ValueError("模型家族与实际模型不一致")
             if data.get("plan_version") in {"layered-integrity-v1", timetable.VERSION}:
                 resolved = resolve_registry_target(registry, registry_id, model, protocol, require_online=True, conn=guard)
                 target_bindings[f"{registry_id}:{model}:{protocol}"] = resolved.snapshot
+                target_meta[f"{registry_id}:{model}:{protocol}"] = {
+                    "family": catalog_row.get("family", "") if catalog_row else "",
+                    "label": catalog_row.get("label", model) if catalog_row else model,
+                }
             matches = cur.execute("SELECT id,enabled FROM channels WHERE registry_channel_id=? AND model=? AND protocol=? ORDER BY id",
                                   (registry_id, model, protocol)).fetchall()
             if matches and not any(row["enabled"] for row in matches):
@@ -391,11 +410,30 @@ def save_schedule_targets(data: dict[str, Any], targets: list[dict[str, Any]]) -
         config = dict(data.get("layered_config") or {})
         if data.get("plan_version") in {"layered-integrity-v1", timetable.VERSION}:
             config["registry_channel_ids"] = list(dict.fromkeys(t["registry_channel_id"] for t in targets))
+            config["group_ids"] = list(dict.fromkeys(t["registry_channel_id"] for t in targets))
             config.pop("production_bindings", None)
             config["target_bindings"] = target_bindings
+            config["target_meta"] = target_meta
         if data.get("plan_version") == timetable.VERSION:
             config["channel_names"] = {str(t["registry_channel_id"]): registry.public(guard.execute("SELECT * FROM channels WHERE id=?", (t["registry_channel_id"],)).fetchone())["name"] for t in targets}
             config["channel_multipliers"] = {str(t["registry_channel_id"]): registry.public(guard.execute("SELECT * FROM channels WHERE id=?", (t["registry_channel_id"],)).fetchone())["multiplier"] for t in targets}
+            group_meta = {}
+            for target in targets:
+                group_id = str(target["registry_channel_id"])
+                channel = registry.public(guard.execute("SELECT * FROM channels WHERE id=?", (target["registry_channel_id"],)).fetchone())
+                meta = group_meta.setdefault(group_id, {
+                    "family": channel["scope"],
+                    "multiplier": channel["multiplier"],
+                    "source_channel_name": channel["name"],
+                    "families": [],
+                })
+                catalog_row = catalog_models.get(model_name(target["model"]))
+                family = catalog_row.get("family") if catalog_row else ""
+                if family and family not in meta["families"]:
+                    meta["families"].append(family)
+            for meta in group_meta.values():
+                meta["families"].sort()
+            config["group_meta"] = group_meta
         schedule_id = _upsert_schedule(cur, {**data, "channel_ids": list(dict.fromkeys(ids)), "layered_config": config})
         if data.get("plan_version") == timetable.VERSION:
             revision = cur.execute("SELECT updated_at FROM schedules WHERE id=?", (schedule_id,)).fetchone()[0]
@@ -663,6 +701,7 @@ def prune_run_history(now: float, retention_days: int) -> int:
         from . import timetable
         registry = get_registry()
         timetable.init_tables(registry)
+        round_notifications_enabled = bool(get_setting("feishu_webhook"))
         # Keep the save/dispatch lock order (Registry, then stability). Archive
         # commits first, so a crash before the report deletion cannot expose a
         # table row whose detail/export has disappeared. Repeating is safe.
@@ -670,11 +709,21 @@ def prune_run_history(now: float, retention_days: int) -> int:
             guard.execute("BEGIN IMMEDIATE")
             cur.execute("BEGIN IMMEDIATE")
             rows = cur.execute("SELECT id,source FROM runs WHERE source IN ('timetable-v2','timetable-v3') AND " + settled, (cutoff,)).fetchall()
+            archived = []
             for run_id, source in rows:
+                if source == "timetable-v3":
+                    if guard.execute("""SELECT 1 FROM integrity_round_cards WHERE run_id=?
+                                         AND (state='sending' OR (state='pending' AND ?)) LIMIT 1""",
+                                     (run_id, int(round_notifications_enabled))).fetchone():
+                        continue
+                    guard.execute("UPDATE integrity_round_cards SET state='disabled' WHERE run_id=? AND state='pending'", (run_id,))
                 table = "integrity_sampling_days" if source == "timetable-v3" else "integrity_timetable_days"
                 guard.execute("UPDATE " + table + " SET archived=1,cancelled=1 WHERE run_id=?", (run_id,))
+                archived.append(run_id)
             guard.commit()
-            removed += cur.execute("DELETE FROM runs WHERE source IN ('timetable-v2','timetable-v3') AND " + settled, (cutoff,)).rowcount
+            for start in range(0, len(archived), 500):
+                ids = archived[start:start + 500]
+                removed += cur.execute("DELETE FROM runs WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids).rowcount
     with cursor() as cur:
         removed += cur.execute(
             "DELETE FROM runs WHERE status IN ('completed','failed') "

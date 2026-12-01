@@ -27,7 +27,7 @@ PROJECTION_FIELDS = {"request_id", "status", "valid", "invalid_reason", "vector"
                      "family", "input_tokens_reported", "output_tokens_reported", "reasoning_tokens_reported", "latency_ms", "duration_ms",
                      "started_at", "finished_at", "calibration_status", "metadata_status", "observation_schema",
                      "manifest_hash", "probe_id", "numbers", "parsed_numbers", "minimum_numbers", "expected_count",
-                     "analyzable", "row_counts", "format_compliant", "format_errors", "choice", "number", "reservation_exceeded"}
+                     "analyzable", "row_counts", "format_compliant", "format_errors", "choice", "number", "candy_total", "count_correct", "allocation_correct", "reason_correct", "strategy_correct", "unique_correct", "reservation_exceeded"}
 
 
 # Kept under the historical module name for external scripts and old imports.
@@ -66,6 +66,10 @@ def clean_projection(value: dict) -> dict:
         elif key in {"latency_ms", "duration_ms", "started_at", "finished_at"}:
             if type(item) not in {int, float} or not math.isfinite(item) or item < 0:
                 raise ValueError("invalid time projection")
+            clean[key] = item
+        elif key == "candy_total" and type(item) is int and abs(item) <= 9999:
+            clean[key] = item
+        elif key in {"count_correct", "allocation_correct", "reason_correct", "strategy_correct", "unique_correct"} and type(item) is bool:
             clean[key] = item
         else:
             clean[key] = _identifier(item)
@@ -356,15 +360,23 @@ class IntegrityStore:
         self.recover_expired_leases()
         with self.registry.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM integrity_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row is None:
-                raise KeyError("integrity job not found")
-            if row["deadline"] <= time.time():
-                raise ValueError("deadline_exceeded")
-            if row["status"] not in {"cancelled", "failed", "partially_completed"}:
-                raise ValueError("job_not_resumable")
-            conn.execute("UPDATE integrity_jobs SET status='queued',reason='explicit_resume',cancel_requested=0,owner=NULL,lease_until=NULL,updated_at=? WHERE job_id=?", (time.time(), job_id))
+            self.resume_in_transaction(conn, job_id, now=time.time())
         return self.public(job_id)
+
+    @staticmethod
+    def resume_in_transaction(conn, job_id, *, now, allow_already_queued=False):
+        """Resume with the caller's occurrence update in the same write transaction."""
+        row = conn.execute("SELECT deadline,status,cancel_requested FROM integrity_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            raise KeyError("integrity job not found")
+        if row["deadline"] <= now:
+            raise ValueError("deadline_exceeded")
+        if allow_already_queued and row["status"] == "queued" and not row["cancel_requested"]:
+            return
+        if row["status"] not in {"cancelled", "failed", "partially_completed"}:
+            raise ValueError("job_not_resumable")
+        conn.execute("""UPDATE integrity_jobs SET status='queued',reason='explicit_resume',
+            cancel_requested=0,owner=NULL,lease_until=NULL,updated_at=? WHERE job_id=?""", (now, job_id))
 
     def daily_budget(self, *, budget_scope="daily", budget_key="layered-default", budget_date=None, timezone="Asia/Shanghai"):
         budget_date = budget_date or datetime.now(ZoneInfo(timezone)).date().isoformat()

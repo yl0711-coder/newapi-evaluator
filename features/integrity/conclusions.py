@@ -6,6 +6,29 @@ def conclusion(methods):
     def unknown(reason, state="review"):
         return {"label": "无法判定：" + reason, "state": state, "model": None,
                 "identity_authenticated": False, "calibration_status": "unvalidated"}
+    ability_items = [methods.get(method, {}) for method in ("modeltrace", "nerfed")]
+    if any((item.get("score", {}).get("strategy_id", "").startswith("ability-")) for item in ability_items):
+        if any(item.get("state") in {"waiting", "sampling"} for item in ability_items):
+            return unknown("采样尚未完成", next(item["state"] for item in ability_items if item.get("state") in {"waiting", "sampling"}))
+        if any(item.get("status") != "completed" or item.get("unknown") or item.get("not_run")
+               or item.get("request_errors") or item.get("valid", 0) < 2 for item in ability_items):
+            return unknown("有效样本不足或连接异常", "incomplete")
+        scores = [item.get("score", {}) for item in ability_items]
+        if any(not score.get("outcomes") or score.get("status") in {"incomplete", "invalid_comparison"}
+               for score in scores):
+            return unknown("能力题结果不完整")
+        comparisons = [score.get("comparison") for score in scores]
+        if all(score.get("status") == "current_only" and comparison is None for score, comparison in zip(scores, comparisons)):
+            return {"label": "能力题已完成，等待历史基线", "state": "reference_missing", "model": None,
+                    "identity_authenticated": False, "calibration_status": "unvalidated"}
+        if any(score.get("status") not in {"degraded", "no_detected_degradation"} for score in scores):
+            return unknown("基线条件不一致或比较证据不足")
+        if any(score.get("status") == "degraded" for score in scores):
+            return {"label": "疑似能力下降", "state": "degraded", "model": None,
+                    "identity_authenticated": False, "calibration_status": "unvalidated"}
+        return {"label": "未检出能力下降", "state": "observed", "model": None,
+                "identity_authenticated": False, "calibration_status": "unvalidated"}
+
     predictions, conditions = [], []
     for method in ("modeltrace", "nerfed"):
         item = methods.get(method, {})

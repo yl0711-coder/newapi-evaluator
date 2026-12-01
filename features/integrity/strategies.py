@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ASSET_ROOT = Path(__file__).with_name("assets")
-MANIFEST_SHA256: dict[str, str] = {'canary': 'c158bb58804d037c5b8d61da9d3cd3cb17f54682ea890215b6c275881b314044', 'health': '992b12f5dfd7d75ac7a46775cd6cab4609cd972e3088498875036ff4d4da1675', 'modeltrace': '17f1abaf4d995ba780ceb8ce56062ddeb4f915891d9129194794f00aa51bf97b', 'nerfed': '3ba9db6576088d46d0cedb79e42067d6da34d8c8d27e831c30ecf3d2916c5f24', 'nerfed-api': '8b4079790f9324e27159ddb9036e4b41697cb7cb849897fae96a1f548c93cef5', 'traceone': '0021a386451b101184d6ff82455a0b17885b938e0b9c81b0ee4d5ef915421b32'}
+MANIFEST_SHA256: dict[str, str] = {'ability': '51a6e78e4cf9ed382cb157d74e053ec2d9328b52092bbd386b47e5d08716b3b0', 'ability-static': 'b691c0c3b3f4df7c2f3e715e75185dcad9c2f85c71b5c1e9fa97d579540a6894', 'ability-structured': '1e8315dd323535be0843dc78467286564c0fc2823eebc8a04254a84c9824d2f3', 'canary': '9f9f78e5c19b3a1e24b64b6c8d58da0ad8ded313edc43aa10a9a2da7273b554d', 'health': '4334678b0b786458b3ec639176a0e54527bb2be70c7137b5efd2c8535393bacb', 'modeltrace': '636c8f847ac98b90dbd21523f6f7978040b2a10e01e57727d4b366225a1b0ebf', 'nerfed': '677330004a28c7cd957bb35cb1dc18e117b698909feca425322869f1d2f8515b', 'nerfed-api': '4d7a8f6b03bab84e8a296e618c36130e9bef65c01f5574b1aa1efe5e1a3ad86e', 'traceone': '0d0c518b5fd73233182998a63576ea4a603413ecf6b917505d107f68c59b5330'}
 
 
 def canonical_json(value: object) -> str:
@@ -96,7 +96,7 @@ def _bundle(strategy_id: str) -> tuple[dict, bytes]:
     for asset in bundle["assets"]:
         _read_verified(asset["path"], asset["sha256"])
     for source, expected in bundle["runtime_hashes"].items():
-        if source not in {"scoring.py", "reference.py", "traceone.py", "hlwy.py", "evidence.py"}:
+        if source not in {"ability.py", "scoring.py", "reference.py", "traceone.py", "hlwy.py", "evidence.py"}:
             raise ValueError("unknown scoring runtime")
         path = Path(__file__).with_name(source)
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:

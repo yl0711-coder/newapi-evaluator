@@ -13,7 +13,7 @@ from features.integrity.strategies import get_strategy
 from features.integrity import retries
 from . import layered, storage
 
-from .timetable_contract import VERSION, LEGACY_VERSIONS, METHODS, GRID, DEFAULTS, WINDOWS, validate_config, local_epoch, build_slots
+from .timetable_contract import VERSION, LEGACY_VERSIONS, METHODS, GRID, DEFAULTS, WINDOWS, MAX_CONCURRENT_GROUPS, validate_config, local_epoch, build_slots, decode_target_key, manifest_id
 
 TERMINAL = layered.TERMINAL
 
@@ -24,9 +24,22 @@ def request_limits(method, config=None):
 
 @lru_cache(maxsize=3)
 def _request_limits(method):
-    requests = retries.requests(get_strategy("nerfed-api" if method == "nerfed" else method), DEFAULTS)
+    requests = retries.requests(get_strategy(manifest_id(method)), DEFAULTS)
     return {"max_requests": len(requests), "max_input_tokens": sum(r.input_tokens_reserved for r in requests),
             "max_output_tokens": sum(r.output_tokens_reserved for r in requests)}
+
+
+def _targets(config):
+    """Return immutable scheduled targets, retaining legacy Astra fallback."""
+    bindings = config.get("target_bindings") or {}
+    targets = []
+    for key in bindings:
+        decoded = decode_target_key(key)
+        if decoded:
+            targets.append(decoded)
+    if targets:
+        return sorted(set(targets))
+    return [(int(group_id), "gpt-6-astra", "responses") for group_id in config.get("group_ids", config.get("registry_channel_ids", []))]
 
 
 def preview(config, timezone, day=None):
@@ -38,16 +51,20 @@ def preview(config, timezone, day=None):
         for key, value in request_limits(row["method"], config).items():
             limits[key] += value
     return {**limits, "date": str(day), "timezone": timezone, "occurrences": len(rows),
-            "channels": len(config["registry_channel_ids"]), "nerfed_batches": sum(r["method"] == "nerfed" for r in rows),
-            "initial_requests": len(rows) * 3, "max_retries": retries.MAX_RETRIES,
+            "channels": len(config["registry_channel_ids"]), "targets": len(_targets(config)),
+            "nerfed_batches": sum(r["method"] == "nerfed" for r in rows),
+            "initial_requests": len(rows), "max_retries": retries.MAX_RETRIES,
             "modeltrace_batches": sum(r["method"] == "modeltrace" for r in rows),
             "shared_health": sum(r["method"] == "health" for r in rows), "cost_stopping_limit": None,
-            "windows_seconds": WINDOWS, "inflight": 1}
+            "windows_seconds": WINDOWS, "inflight": MAX_CONCURRENT_GROUPS, "per_group_inflight": 1}
 
 
 def init_tables(registry=None):
     with (registry or get_registry()).connect() as conn:
         conn.executescript("""
+        CREATE TABLE IF NOT EXISTS integrity_round_cards (
+          run_id INTEGER NOT NULL, due REAL NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+          sent_pages INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id,due));
         CREATE TABLE IF NOT EXISTS integrity_sampling_controls (
           schedule_id INTEGER PRIMARY KEY, revision REAL NOT NULL, enabled INTEGER NOT NULL,
           timezone TEXT NOT NULL, config_json TEXT NOT NULL);
@@ -58,6 +75,7 @@ def init_tables(registry=None):
         CREATE TABLE IF NOT EXISTS integrity_sampling_occurrences (
           slot_key TEXT PRIMARY KEY, schedule_id INTEGER NOT NULL, run_id INTEGER NOT NULL,
           budget_date TEXT NOT NULL, clock TEXT NOT NULL, registry_channel_id INTEGER NOT NULL,
+          model TEXT NOT NULL DEFAULT 'gpt-6-astra', protocol TEXT NOT NULL DEFAULT 'responses',
           method TEXT NOT NULL, due REAL NOT NULL, deadline REAL NOT NULL, dependency TEXT,
           priority INTEGER NOT NULL, revision REAL NOT NULL, snapshot_json TEXT NOT NULL,
           job_id TEXT, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
@@ -71,6 +89,11 @@ def init_tables(registry=None):
             conn.execute("ALTER TABLE integrity_sampling_days ADD COLUMN budget_timezone TEXT NOT NULL DEFAULT ''")
         if "archived" not in {r[1] for r in conn.execute("PRAGMA table_info(integrity_sampling_days)")}:
             conn.execute("ALTER TABLE integrity_sampling_days ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(integrity_sampling_occurrences)")}
+        if "model" not in columns:
+            conn.execute("ALTER TABLE integrity_sampling_occurrences ADD COLUMN model TEXT NOT NULL DEFAULT 'gpt-6-astra'")
+        if "protocol" not in columns:
+            conn.execute("ALTER TABLE integrity_sampling_occurrences ADD COLUMN protocol TEXT NOT NULL DEFAULT 'responses'")
 
 
 def write_control(conn, schedule_id, revision, enabled, timezone, config):
@@ -86,21 +109,48 @@ def disable_control(conn, schedule_id):
 
 def selected(control, row):
     config = json.loads(control["config_json"])
-    if (not control["enabled"] or row["registry_channel_id"] not in config["registry_channel_ids"]
+    if (row["reason"] == "duplicate_occurrence" or not control["enabled"]
+            or row["registry_channel_id"] not in config["registry_channel_ids"]
             or local_epoch(row["budget_date"], row["clock"], ZoneInfo(control["timezone"])) != row["due"]):
         return False
+    if config.get("target_bindings"):
+        key = f"{row['registry_channel_id']}:{row['model']}:{row['protocol']}"
+        if key not in config["target_bindings"]:
+            return False
     if row["method"] == "health":
         return any(row["clock"] in config[m + "_times"] for m in METHODS)
     return row["clock"] in config[row["method"] + "_times"]
+
+
+def canonical_slots(slots):
+    """Keep raw audit evidence, but never present a cancelled alias as a new round."""
+    chosen = {}
+    rank = lambda r: (r["status"] == "completed",
+                      bool(r.get("summary", {}).get("physical_attempts")), r["status"] == "running")
+    for row in slots:
+        if row.get("reason") == "duplicate_occurrence":
+            continue
+        if not row.get("slot_key", "").startswith("sampling-v3:"):
+            yield row
+            continue
+        key = tuple(row.get(k) for k in ("run_id", "due", "registry_channel_id", "model", "protocol", "method"))
+        if key not in chosen or rank(row) > rank(chosen[key]):
+            chosen[key] = row
+    yield from chosen.values()
 
 
 def decode(row):
     row = dict(row)
     row["summary"] = storage.loads(row.pop("summary_json"), {})
     row["snapshot"] = storage.loads(row.pop("snapshot_json"), {})
-    row["model"], row["protocol"] = "gpt-6-astra", "responses"
+    row["model"] = row.get("model") or "gpt-6-astra"
+    row["protocol"] = row.get("protocol") or "responses"
     row["slot"] = row["clock"] + "-" + row["method"]
-    row["target_snapshot"] = row["snapshot"].get("layered_config", {}).get("target_bindings", {}).get(f"{row['registry_channel_id']}:gpt-6-astra:responses", {})
+    key = f"{row['registry_channel_id']}:{row['model']}:{row['protocol']}"
+    row["target_snapshot"] = row["snapshot"].get("layered_config", {}).get("target_bindings", {}).get(key, {})
+    row["target_meta"] = row["snapshot"].get("layered_config", {}).get("target_meta", {}).get(key, {})
+    row["family"] = row["target_meta"].get("family", "")
+    row["model_label"] = row["target_meta"].get("label", row["model"])
     return row
 
 
@@ -175,17 +225,45 @@ def reconcile(schedule, day, *, now=None):
             conn.execute("UPDATE integrity_sampling_days SET budget_timezone=? WHERE run_id=?", (snapshot["timezone"], run_id))
         snapshot = {**snapshot, "layered_config": schedule["layered_config"], "timezone": schedule["timezone"],
                     "revision": schedule["updated_at"], "targets": [{k: t[k] for k in ("id", "registry_channel_id", "model", "protocol")} for t in storage.list_channels(ids=schedule["channel_ids"])]}
+        from .round_cards import freeze_labels
+        snapshot["card_labels"] = freeze_labels(registry, schedule["layered_config"])
+        conn.executemany("INSERT OR IGNORE INTO integrity_round_cards(run_id,due) VALUES(?,?)",
+                         [(run_id, due) for due in {r["due"] for r in rows if r["deadline"] > now and r["due"] > schedule["updated_at"]}])
         for row in rows:
+            # Older mixed-model plans used another key for the same Astra
+            # occurrence. Keep the existing ledger, preferring evidence that
+            # has already crossed the physical send boundary.
+            matches = conn.execute("""SELECT o.slot_key,o.job_id,o.status,
+                    EXISTS(SELECT 1 FROM integrity_attempts a WHERE a.job_id=o.job_id) AS attempted
+                FROM integrity_sampling_occurrences o
+                WHERE o.run_id=? AND o.due=? AND o.registry_channel_id=? AND o.model=? AND o.protocol=? AND o.method=?
+                ORDER BY attempted DESC, (o.status='completed') DESC, (o.status='running') DESC,
+                         (o.status='pending') DESC, o.slot_key""",
+                (run_id, row["due"], row["registry_channel_id"], row["model"], row["protocol"], row["method"])).fetchall()
+            if matches:
+                row["slot_key"] = matches[0]["slot_key"]
+            for duplicate in matches[1:]:
+                if duplicate["status"] not in {"pending", "running"}:
+                    continue
+                if duplicate["job_id"]:
+                    conn.execute("""UPDATE integrity_jobs SET cancel_requested=1,
+                        status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END
+                        WHERE job_id=?""", (duplicate["job_id"],))
+                if duplicate["status"] == "pending":
+                    conn.execute("""UPDATE integrity_sampling_occurrences
+                        SET status='cancelled',reason='duplicate_occurrence',updated_at=? WHERE slot_key=?""",
+                        (now, duplicate["slot_key"]))
             state = "pending" if row["due"] > schedule["updated_at"] else "skipped"
             reason = "" if state == "pending" else "not_scheduled_before_save"
-            conn.execute("INSERT OR IGNORE INTO integrity_sampling_occurrences(slot_key,schedule_id,run_id,budget_date,clock,registry_channel_id,method,due,deadline,dependency,priority,revision,snapshot_json,status,reason,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (row["slot_key"], row["schedule_id"], run_id, row["budget_date"], row["clock"], row["registry_channel_id"], row["method"], row["due"], row["deadline"], row["dependency"], row["priority"], schedule["updated_at"], storage.dumps(snapshot), state, reason, now))
+            conn.execute("INSERT OR IGNORE INTO integrity_sampling_occurrences(slot_key,schedule_id,run_id,budget_date,clock,registry_channel_id,model,protocol,method,due,deadline,dependency,priority,revision,snapshot_json,status,reason,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (row["slot_key"], row["schedule_id"], run_id, row["budget_date"], row["clock"], row["registry_channel_id"], row["model"], row["protocol"], row["method"], row["due"], row["deadline"], row["dependency"], row["priority"], schedule["updated_at"], storage.dumps(snapshot), state, reason, now))
             old = conn.execute("SELECT o.*, (SELECT COUNT(*) FROM integrity_attempts a WHERE a.job_id=o.job_id) AS attempts FROM integrity_sampling_occurrences o WHERE slot_key=?", (row["slot_key"],)).fetchone()
-            if old["attempts"] == 0 and old["due"] > now and old["status"] in {"pending", "cancelled"} and control["enabled"] and not (saved and saved["cancelled"]):
+            if (old["attempts"] == 0 and old["due"] > now and old["status"] in {"pending", "cancelled"}
+                    and old["reason"] != "duplicate_occurrence" and control["enabled"] and not (saved and saved["cancelled"])):
                 conn.execute("UPDATE integrity_sampling_occurrences SET status='pending',reason='',revision=?,snapshot_json=?,priority=?,deadline=?,updated_at=? WHERE slot_key=?", (schedule["updated_at"], storage.dumps(snapshot), row["priority"], row["deadline"], now, row["slot_key"]))
                 if old["job_id"]:
-                    target = snapshot["layered_config"]["target_bindings"][f"{row['registry_channel_id']}:gpt-6-astra:responses"]
-                    target_id = next(t["id"] for t in snapshot["targets"] if t["registry_channel_id"] == row["registry_channel_id"])
+                    target = snapshot["layered_config"]["target_bindings"][f"{row['registry_channel_id']}:{row['model']}:{row['protocol']}"]
+                    target_id = next(t["id"] for t in snapshot["targets"] if t["registry_channel_id"] == row["registry_channel_id"] and t["model"] == row["model"] and t["protocol"] == row["protocol"])
                     conn.execute("UPDATE integrity_jobs SET status='queued',cancel_requested=0,target_json=? WHERE job_id=? AND status IN ('queued','cancelled')", (storage.dumps({**target, "target_id": str(target_id)}), old["job_id"]))
         current = conn.execute("SELECT * FROM integrity_sampling_occurrences WHERE schedule_id=? AND status IN ('pending','running')", (schedule["id"],)).fetchall()
         for row in current:
@@ -211,6 +289,21 @@ def retire_legacy():
     layered.init_tables()
     with storage.cursor() as cur:
         active_legacy = [(r['id'], r['version']) for r in cur.execute("SELECT id,json_extract(snapshot_json,'$.plan_version') AS version FROM runs WHERE json_extract(snapshot_json,'$.plan_version') IN ('layered-integrity-v1','layered-integrity-v2') AND status IN ('pending','running')")]
+
+    def old_summary(job):
+        # Keep the original ledger and its recorded attempts. The old scorer
+        # may no longer be available; in that case do not invent a new grade.
+        requested = {item["request_id"].partition(":retry-")[0] for item in job["request_manifest"]}
+        with get_registry().connect() as conn:
+            attempted = {row[0].partition(":retry-")[0] for row in conn.execute(
+                "SELECT request_id FROM integrity_attempts WHERE job_id=?", (job["job_id"],))}
+        consumed = job["consumed"]
+        counts = {"planned": len(requested), "attempted": len(attempted),
+                  "physical_attempts": consumed["requests"], "unknown": consumed["unknown_requests"],
+                  "not_run": len(requested - attempted)}
+        return {**counts, "fees": job["fees"], "score": {"status": "incomplete",
+                 "manifest_hash": job["strategy"].get("manifest_hash"), "reason": "legacy_publication_incompatible"}}
+
     affected = {run_id for run_id, version in active_legacy if version == layered.VERSION}
     for slot in layered.slots():
         if slot["status"] in TERMINAL:
@@ -218,7 +311,11 @@ def retire_legacy():
         job = ledger.job(slot["job_id"]) if slot["job_id"] else ledger.job_by_key(slot["slot_key"])
         affected.add(slot["run_id"])
         if job and job["status"] in TERMINAL:
-            integrity.publish_slot(slot, job)
+            try:
+                integrity.publish_slot(slot, job)
+            except (ValueError, KeyError):
+                layered.update_slot(slot["slot_key"], "partially_completed", reason="legacy_publication_incompatible",
+                                    summary=old_summary(job), job_id=job["job_id"], target=job["target_snapshot"])
         else:
             if job:
                 ledger.retire(job["job_id"])
@@ -226,7 +323,11 @@ def retire_legacy():
             if job:
                 job = ledger.job(job["job_id"])
                 run = storage.get_run(slot["run_id"])
-                summary = integrity.slot_summary(slot, job, get_strategy(slot["method"]), run["snapshot"]["layered_config"], job["target_snapshot"])
+                try:
+                    summary = integrity.slot_summary(slot, job, get_strategy(job["strategy"]["strategy_id"]),
+                                run["snapshot"]["layered_config"], job["target_snapshot"])
+                except (ValueError, KeyError):
+                    summary = old_summary(job)
             layered.update_slot(slot["slot_key"], "cancelled", reason="scheduled_methods_upgraded", summary=summary,
                                 job_id=job["job_id"] if job else None,
                                 target=job["target_snapshot"] if job else None)
@@ -248,11 +349,16 @@ def retire_legacy():
                 job = ledger.job(job["job_id"])
             config = slot["snapshot"]["layered_config"]
             baseline_id = config.get("baseline_ids", {}).get(str(slot["registry_channel_id"]))
-            summary = integrity.slot_summary(slot, job, get_strategy(slot["method"]),
-                        {**config, "baseline_id": baseline_id}, job["target_snapshot"])
-            summary["request_errors"] = sum(r.get("status", "completed") not in {"completed", "success", "ok"} for r in job["results"])
-            if job["status"] in TERMINAL and job["status"] != "cancelled":
-                status, reason = job["status"], job["reason"]
+            try:
+                summary = integrity.slot_summary(slot, job, get_strategy(job["strategy"]["strategy_id"]),
+                            {**config, "baseline_id": baseline_id}, job["target_snapshot"])
+            except (ValueError, KeyError):
+                summary = old_summary(job)
+                status, reason = "partially_completed", "legacy_publication_incompatible"
+            else:
+                summary["request_errors"] = sum(r.get("status", "completed") not in {"completed", "success", "ok"} for r in job["results"])
+                if job["status"] in TERMINAL and job["status"] != "cancelled":
+                    status, reason = job["status"], job["reason"]
         with get_registry().connect() as conn:
             conn.execute("UPDATE integrity_occurrences SET status=?,reason=?,summary_json=COALESCE(?,summary_json),job_id=COALESCE(?,job_id) WHERE slot_key=?",
                          (status, reason, storage.dumps(summary) if summary else None, job["job_id"] if job else None, slot["slot_key"]))
@@ -264,7 +370,7 @@ def retire_legacy():
     for run_id in affected_v2:
         rows = slots(run_id, legacy=True)
         keys = ("planned", "attempted", "valid", "invalid", "unknown", "not_run")
-        counters = {k: sum(r["summary"].get(k, len(get_strategy(r["method"]).probes) if k in {"planned", "not_run"} else 0) for r in rows) for k in keys}
+        counters = {k: sum(r["summary"].get(k, len(get_strategy(manifest_id(r["method"])).probes) if k in {"planned", "not_run"} else 0) for r in rows) for k in keys}
         with storage.cursor() as cur:
             cur.execute("UPDATE runs SET status=?,summary_json=?,notify_status='disabled',finished_at=? WHERE id=? AND status IN ('pending','running')",
                 ("completed" if all(r["status"] == "completed" for r in rows) else "incomplete",
@@ -337,12 +443,17 @@ def send_guard(slot):
             ORDER BY o.priority,o.deadline,o.last_probe,o.registry_channel_id,o.due LIMIT 64""", (time.time(), time.time()))
         order = lambda r: (r["priority"], r["deadline"], r["last_probe"], r["registry_channel_id"], r["due"])
         for other in candidates:
+            # Priority fencing is scoped to one multiplier group.  A pending
+            # probe from another group must not invalidate a permit selected by
+            # the independent-group dispatcher.
+            if other["registry_channel_id"] != slot["registry_channel_id"]:
+                continue
             if order(other) >= order(row):
                 break
             if selected(other, other):
                 raise ExecutionStopped("yielded", "higher_priority_ready")
         config = json.loads(control["config_json"])
-        bound = config["target_bindings"].get(f"{slot['registry_channel_id']}:gpt-6-astra:responses")
+        bound = config["target_bindings"].get(f"{slot['registry_channel_id']}:{slot['model']}:{slot['protocol']}")
         frozen = json.loads(job["target_json"])
         if not bound or any(frozen.get(k) != value for k, value in bound.items()):
             raise ExecutionStopped("rejected", "schedule_target_changed")
@@ -362,7 +473,7 @@ def daily_limits(conn, schedule_id, day, control=None):
     limits = {k: 0 for k in request_limits("modeltrace")}
     # Retain consumed and unknown estimates across revisions in the same ledger.
     for row in conn.execute("SELECT o.*, (SELECT COUNT(*) FROM integrity_attempts a WHERE a.job_id=o.job_id) AS attempts, (SELECT COALESCE(SUM(input_cap),0) FROM integrity_attempts a WHERE a.job_id=o.job_id) AS input_used, (SELECT COALESCE(SUM(output_cap),0) FROM integrity_attempts a WHERE a.job_id=o.job_id) AS output_used FROM integrity_sampling_occurrences o WHERE schedule_id=? AND budget_date=?", (schedule_id, day)):
-        caps = request_limits(row["method"]) if selected(control, row) and row["reason"] != "not_scheduled_before_save" else {"max_requests": row["attempts"], "max_input_tokens": row["input_used"], "max_output_tokens": row["output_used"]}
+        caps = request_limits(row["method"]) if selected(control, row) and row["reason"] not in {"not_scheduled_before_save", "duplicate_occurrence"} else {"max_requests": row["attempts"], "max_input_tokens": row["input_used"], "max_output_tokens": row["output_used"]}
         for key in limits:
             limits[key] += caps[key]
     return limits

@@ -6,14 +6,14 @@ window.timetableDemoReport = function () {
   for (const channel of channels) for (const [index, clock] of times.entries()) {
     const waiting = index === 5, uncertain = channel.id === 902 && [1,2,4].includes(index);
     const other = channel.id === 903 && index === 2;
-    const label = waiting ? '无法判定：采样尚未完成' : uncertain ? '无法判定：MT 与 Nerfed 结果不一致' : other ? '更接近 gpt-6-sol' : '更接近 Astra';
-    const state = waiting ? 'waiting' : uncertain ? 'review' : 'observed';
+    const label = waiting ? '无法判定：采样尚未完成' : uncertain ? '糖果题答错' : other ? '算法策略题答错' : '两题通过';
+    const state = waiting ? 'waiting' : uncertain || other ? 'review' : 'observed';
     const scheduled_at = `${date}T${clock}:00+08:00`, due = Date.parse(scheduled_at) / 1000;
     rows.push({run_id:'演示日计划',date,timezone,scheduled_at,scheduled_at_utc:due,
       registry_channel_id:channel.id,channel_name:channel.name,
       sampling_period:waiting?'未采样':`${scheduled_at} – ${date}T${clock}:30+08:00`,
-      conclusion:{label,state,model:waiting||uncertain?null:other?'gpt-6-sol':'gpt-6-astra',identity_authenticated:false,calibration_status:'unvalidated'},
-      state,status:label,anomaly:uncertain,calibration_status:'unvalidated'});
+      conclusion:{label,state,model:null,identity_authenticated:false,calibration_status:'unvalidated'},
+      state,status:label,anomaly:uncertain || other,calibration_status:'unvalidated'});
   }
   return {synthetic:true,rows,total:rows.length,displayed:rows.length,counts:{},empty_plans:[],truncated:false};
 };

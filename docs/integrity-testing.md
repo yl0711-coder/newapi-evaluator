@@ -23,7 +23,7 @@
 | workbench-browser | `scripts/ui_smoke.cjs` | 原导航、主题、六题准入、双端报告、各导出与窄屏；600秒 |
 | protocol-browser / diagnosis-browser / model-coverage-browser / monitor-control-browser | 清单对应 `.cjs` | 实际HTTP、旧HMAC、控制面与覆盖兼容；各300秒 |
 | integrity-browser | `scripts/integrity_ui.cjs` | 三项首测、主动Canary完整193请求、显式参照、取消恢复、导出、重载、HLwY/KBF及账号离线；600秒 |
-| integrity-timetable-browser | `scripts/integrity_timetable_ui.cjs` | v3同步网格、双空、默认整点/半点48轮及288首次请求、恢复默认、六轮36独立请求、零Canary、历史名称倍率、结论及筛选导出、合成演示与窄屏；600秒 |
+| integrity-timetable-browser | `scripts/integrity_timetable_ui.cjs` | v3同步网格、双空、默认整点/半点48轮及单目标96次首次请求、恢复默认、单目标六轮12次独立请求、零Canary、历史名称倍率、结论及筛选导出、合成演示与窄屏；600秒 |
 | build-container | `scripts/image_quality_container.py --output` | 当前镜像all/image-quality健康、火山11型号及空历史、完整性页面/API、主动默认off、定时状态、离线零出站，自有容器精确清理；900秒 |
 | legacy-acceptance | `scripts/acceptance.py --sha --output` | 仅独立干净SHA，既有实验室全量、持续与混合负载；1200秒 |
 
@@ -31,9 +31,9 @@
 
 `test_channel_monitor` 覆盖 rc.26 真实字段、默认设置、启停元数据、分页和明确确认，五次故障及第五次成功、2/4/8/16秒退避与原窗、60秒后仅一次连通性复测、答错偏离相邻两轮与答对偏离相邻三轮、匹配/无法判定/手动/漏轮断链及路径切换不混算。所有恢复统一要求本轮完整飞书正向上线成员、确认自有停用、糖果正确及3MT匹配；覆盖缺行、下线、空Key、坏行、重复、换Key、读取失败、换表未同步和generation漂移，已启用不重复启用。覆盖观测屏障后多渠道故障持久熔断、manual不自动解除、完整健康scheduled解除、解除前当前未锁定映射全集及Registry/管理状态复验、暂停确认和revision门闩；先确认补位再逐项检查全分组模型四条，候补未知或覆盖不全不能继续停用。另保留MT漏测分母、配置/版本漂移、人工锁定/接管、取消与重启 unknown、管理假成功/回读不符/未知写入，以及恢复或删除映射后动作依据可追溯。此模块单独采用首次加四次重试，不改变既有 MT/Nerfed 定时合同。浏览器使用可控时钟推进真实调度轮次，核对61次回环模型请求、6次管理动作、熔断确认门闩及2/3计数截图，不等待真实90分钟。完整性容器组验证入口、静态资源、默认暂停及空账本。
 
-`test_integrity_timetable` 验证 `layered-integrity-v3` 每个选定时刻各执行MT三题和Nerfed三题，互不复用答案，无health或Canary。默认全天48轮（整点/半点），单渠道首次288请求；已确认连接故障、超时或断流每题再重试三次，最多1152物理请求。十分钟刻度仍可显式自定义，已有配置与双空保留。成功立即停止重试；HTTP错误、格式无效及unknown不重发。固定逻辑分母与物理尝试、最终错误分别计数；早期断联后成功只用最终结果评分。
+`test_integrity_timetable` 验证 `layered-integrity-v3` 每个选定时刻各执行糖果题和算法策略题各一道，互不复用答案，无health或Canary。默认全天48轮（整点/半点），每个倍率分组的代表模型首次96请求；已确认连接故障、超时或断流每题再重试三次，最多384次物理请求。十分钟刻度仍可显式自定义，已有配置与双空保留。成功立即停止重试；HTTP错误、格式无效及unknown不重发。固定逻辑分母与物理尝试、最终错误分别计数；早期断联后成功只用最终结果评分。
 
-同模块覆盖同步集合与显式空、非法刻度、DST gap/fold、原due起600秒窗口、两把共享发送容量、题边界公平轮转、保存/暂停/删除许可竞态、未来零尝试重开、过去不追赶、跨库重关联、日期归档保留attempt/消费、终态纯重建及取消恢复unknown不重发。`test_scheduled_executor_enabled` 通过正常workbench lifespan与真实受保护回环HTTP确认：主动消费者未设置或off时，已启用计划仍自动执行MT3+Nerfed3；暂停/删除后零发送，退出停止调度。
+同模块覆盖同步集合与显式空、非法刻度、DST gap/fold、原due起600秒窗口、最多8个不同倍率分组并发、题边界公平轮转、保存/暂停/删除许可竞态、未来零尝试重开、过去不追赶、跨库重关联、日期归档保留attempt/消费、终态纯重建及取消恢复unknown不重发。`test_scheduled_executor_enabled` 通过正常workbench lifespan与真实受保护回环HTTP确认：主动消费者未设置或off时，已启用计划仍自动执行双题；暂停/删除后零发送，退出停止调度。
 
 结论回归验证两方法完成、每法至少两有效答、无缺测/unknown/最终请求异常、同采样条件、排名与预测一致、top概率至少0.8且分数领先至少0.5。两法一致才显示“更接近 Astra / 更接近某模型”；不足、冲突、异常均为“无法判定”。这些是保守闭集行为指纹规则，普通API校准仍为unvalidated，不认证模型身份。定时页面仅展示结论；技术分母保留在受鉴权报告和导出，旧报告继续可读。
 

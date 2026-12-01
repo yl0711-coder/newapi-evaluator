@@ -1,6 +1,9 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>公共渠道 | 模型测试工作台</title><link rel="stylesheet" href="/assets/common.css"><script src="/assets/common.js" defer></script><link rel="stylesheet" href="/assets/model-coverage.css"><script src="/assets/model-coverage.js" defer></script><script src="/assets/channels.js" defer></script></head>
 <body><script src="/assets/feishu-channels.js" defer></script><main class="page"><p class="eyebrow">SHARED CHANNELS</p><h1>公共渠道与常用模型。</h1><p class="muted">保存名称、Base URL、密钥和倍率。密钥保存后不再回显，修改时留空即可保留。</p>
+<details class="panel" id="source-inventory"><summary>从库渠道清单</summary>
+<p class="hint" id="inventory-status" role="status"></p><input type="search" id="inventory-search" aria-label="搜索从库渠道或分组" placeholder="搜索渠道、分组或地址">
+<div id="inventory-list"></div></details>
 <section class="panel" aria-labelledby="feishu-heading"><h2 id="feishu-heading">从飞书同步渠道</h2>
 <p class="hint">读取“已上线”且 apikey 非空的记录，使用 baseurl、渠道名称、模型家族和采购倍率。同步只更新渠道资料。</p>
 <details id="feishu-config"><summary>飞书连接设置</summary><form id="feishu-form" autocomplete="off">

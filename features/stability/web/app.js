@@ -1,6 +1,6 @@
 const state = {
   inventory: [], channels: [], candidates: [], baselines: [], baselineIds: {}, schedules: [], runs: [], reportGroups: [],
-  maxConcurrentProbes: 2, timetable: {modeltrace_times: [], nerfed_times: []}, timetableDefaults: null, previewGeneration: 0,
+  maxConcurrentProbes: 2, timetableMaxConcurrentProbes: 8, timetable: {modeltrace_times: [], nerfed_times: []}, timetableDefaults: null, previewGeneration: 0,
   reportView: "overview", reportDemo: false, reportData: null, reportGeneration: 0, realReportFilters: null,
 };
 const $ = (selector) => document.querySelector(selector);
@@ -20,6 +20,10 @@ function publicChannelLabel(channel = {}) {
     name: channel.name ?? channel.channel_name,
     multiplier: channel.multiplier ?? channel.channel_multiplier,
   });
+}
+
+function multiplierGroupLabel(group = {}) {
+  return group.group_label || `${group.group_family || group.scope || "未标注家族"} · ${Number(group.group_multiplier ?? group.multiplier ?? 1).toFixed(2).replace(/\.00$/, "")}x`;
 }
 
 function toast(message) {
@@ -63,10 +67,14 @@ async function loadHealth() {
     }
     $("#health-card").classList.toggle("bad", !okay);
     $("#health-label").textContent = okay ? "服务正常" : "服务降级";
-    $("#health-detail").textContent = `${data.scheduler.active_runs} 个任务运行中 · 请求最多 ${state.maxConcurrentProbes} 并发`;
+    const scheduledFanout = Number(data.scheduled_integrity_executor?.timetable_max_concurrent_probes);
+    if (Number.isInteger(scheduledFanout) && scheduledFanout > 0) state.timetableMaxConcurrentProbes = scheduledFanout;
+    const fanoutText = Number.isInteger(scheduledFanout) ? ` · 定时倍率分组最多 ${scheduledFanout} 并发` : "";
+    $("#health-detail").textContent = `${data.scheduler.active_runs} 个任务运行中 · 普通请求最多 ${state.maxConcurrentProbes} 并发${fanoutText}`;
     const scheduled = data.scheduled_integrity_executor ?? data.layered_executor;
+    const fanout = Number(scheduled?.timetable_max_concurrent_probes);
     $("#layered-executor-status").textContent = scheduled?.enabled && scheduled?.running
-      ? "定时采样已启用；MT 与 Nerfed 按已保存的启用计划自动运行，暂停计划即可停止。"
+      ? `定时采样已启用；能力题按倍率分组并发，最多同时 ${Number.isInteger(fanout) ? fanout : "-"} 个目标，暂停计划即可停止。`
       : "定时采样服务未运行；请检查服务状态，已保存的计划时刻不会自动补采。";
   } catch {
     $("#health-card").classList.add("bad");
@@ -175,10 +183,19 @@ function renderSchedules() {
     const card = text("article", "", "panel");
     card.append(text("h3", schedule.name));
     if (schedule.plan_version === "layered-integrity-v3") {
-      const c = schedule.layered_config, n = c.registry_channel_ids.length;
-      const total = n * 6 * c.modeltrace_times.length;
-      card.append(text("p", `每天 · ${n} 渠道 · MT / Nerfed 同轮采样 · ${c.modeltrace_times.length} 个采样时刻`));
-      card.append(text("p", `${schedule.timezone} · 首次 ${total} 次，断联最多再重试三次 · 用户报告仅展示结论`));
+      const c = schedule.layered_config, groupIds = c.group_ids || c.registry_channel_ids || [], n = groupIds.length;
+      const targetCount = Object.keys(c.target_bindings || {}).length || n;
+      const total = targetCount * 2 * c.modeltrace_times.length;
+      const groupLabels = groupIds.map(id => {
+        const meta = c.group_meta?.[String(id)] || {};
+        const candidate = state.candidates.find(item => (item.registry_group_id || item.registry_channel_id) === id);
+        const label = meta.group_label || candidate?.group_label || `${meta.family || candidate?.group_family || "未标注家族"} · ${Number(meta.multiplier ?? candidate?.group_multiplier ?? 1).toFixed(2).replace(/\.00$/, "")}x`;
+        const families = meta.families || candidate?.group_families || [];
+        return families.length ? `${label}（${families.join("、")}）` : label;
+      });
+      card.append(text("p", `每天 · ${n} 个倍率分组 · 能力题双轨同轮采样 · ${c.modeltrace_times.length} 个采样时刻`));
+      if (groupLabels.length) card.append(text("p", `分组：${groupLabels.join("、")}`));
+      card.append(text("p", `${schedule.timezone} · 首次 ${total} 次 · 倍率分组最多 ${state.timetableMaxConcurrentProbes} 并发 · 断联最多再重试三次 · 用户报告仅展示结论`));
     } else if (schedule.plan_version === "layered-integrity-v1") {
       const config = schedule.layered_config;
       const n = config.registry_channel_ids.length;
@@ -217,40 +234,98 @@ function renderLegacyPicker(selected = []) {
   }));
 }
 
-function renderChannelPicker(selected = [], registrySelected = []) {
+function renderChannelPicker(selected = [], registrySelected = [], targetSelected = []) {
   const version = $("#schedule-pack").value;
   const v2 = version === "layered-integrity-v3", layered = v2;
   $("#timetable-fields").hidden = !v2;
   for (const id of ["times","rounds","interval","notify-delay","concurrency","success","timeout","break","speed-mode","baseline-runs","slow-ratio","p95"]) $(`#schedule-${id}`).closest("label").hidden = layered;
   if (!layered) { renderLegacyPicker(selected); return; }
   const root = $("#channel-picker");
-  root.replaceChildren(...state.candidates.map(channel => {
-    const row = text("article", "", "panel");
-    const label = text("label", "");
-    const input = document.createElement("input"); input.type = "checkbox";
-    input.dataset.registry = channel.registry_channel_id;
-    input.checked = registrySelected.includes(channel.registry_channel_id);
-    input.setAttribute("aria-label", `选择公共渠道 ${publicChannelLabel(channel)}`);
-    const reason = !channel.enabled ? "registry_disabled" : channel.credential_status !== "available" ? `credential_${channel.credential_status}` : "";
-    input.disabled = Boolean(reason);
-    label.append(input, document.createTextNode(`${publicChannelLabel(channel)} · ${channel.status} · 凭据 ${channel.credential_status} · ${channel.discovery_status}`));
-    row.append(label);
-    let eligible = !reason;
-    for (const model of v2 ? ["gpt-6-astra"] : ["gpt-6-astra", "gpt-6.1-sol"]) {
-      const select = document.createElement("select"); select.dataset.model = model; select.setAttribute("aria-label", `${publicChannelLabel(channel)} ${model} 模型与协议`);
-      const choices = channel.models.filter(item => item.catalog_model === model);
-      select.replaceChildren(...choices.map(item => new Option(`${item.model} / ${item.protocol}${item.reason ? " · " + item.reason : ""}`, JSON.stringify(item))));
-      if (!choices.some(item => item.eligible)) eligible = false;
-      select.disabled = !choices.length || choices.every(item => !item.eligible);
-      row.append(text("span", model), select);
+  state.selectedTargetKeys = new Set(targetSelected);
+  const selectedKeys = state.selectedTargetKeys;
+  const sourceGroups = new Map();
+  for (const candidate of state.candidates) {
+    const source = candidate.source_channel_name || candidate.name || "未命名渠道";
+    if (!sourceGroups.has(source)) sourceGroups.set(source, []);
+    sourceGroups.get(source).push(candidate);
+  }
+  root.replaceChildren(...[...sourceGroups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([source, candidates]) => {
+    const sourcePanel = text("section", "", "panel channel-source-group");
+    sourcePanel.append(text("h3", `上游渠道 · ${source}`));
+    for (const channel of candidates.sort((a, b) => multiplierGroupLabel(a).localeCompare(multiplierGroupLabel(b)))) {
+      const row = text("article", "", "channel-group-row");
+      const label = text("label", "");
+      const input = document.createElement("input"); input.type = "checkbox";
+      const groupId = Number(channel.registry_group_id || channel.registry_channel_id);
+      input.dataset.registry = groupId;
+      input.dataset.group = "true";
+      input.setAttribute("aria-label", `选择倍率分组 ${multiplierGroupLabel(channel)}`);
+      const reason = !channel.enabled ? "registry_disabled" : channel.credential_status !== "available" ? `credential_${channel.credential_status}` : "";
+      const targets = channel.models.filter(item => item.eligible);
+      const eligible = !reason && targets.length > 0;
+      input.checked = selectedKeys.size > 0 ? [...selectedKeys].some(key => key.startsWith(`${groupId}:`)) : registrySelected.includes(groupId);
+      input.disabled = !eligible;
+      label.append(input, document.createTextNode(`${multiplierGroupLabel(channel)} · ${channel.status} · 凭据 ${channel.credential_status} · ${channel.discovery_status}`));
+      row.append(label);
+      if (channel.group_families?.length) row.append(text("small", `所属家族：${channel.group_families.join("、")}`, "muted"));
+      input.addEventListener("change", () => {
+        renderUnifiedModelPicker();
+        updateTimetablePreview();
+      });
+      if (!eligible) row.append(text("p", `不可执行：${reason || channel.models.filter(m => ["gpt-6-astra","gpt-6.1-sol"].includes(m.catalog_model)).map(m => m.reason).filter(Boolean).join(" / ") || "模型未登记"}；请核对公共渠道的已上线状态、启用、凭据及模型/协议映射`, "form-error"));
+      sourcePanel.append(row);
     }
-    input.disabled = !eligible;
-    input.addEventListener("change", updateTimetablePreview);
-    if (!eligible) row.append(text("p", `不可执行：${reason || channel.models.filter(m => ["gpt-6-astra","gpt-6.1-sol"].includes(m.catalog_model)).map(m => m.reason).filter(Boolean).join(" / ") || "模型未登记"}；请核对公共渠道的已上线状态、启用、凭据及模型/协议映射`, "form-error"));
-    return row;
+    return sourcePanel;
   }));
   if (!state.candidates.length) root.append(text("p", "公共库暂无候选渠道。先在公共渠道页新增，再刷新。"));
+  renderUnifiedModelPicker();
   updateTimetablePreview();
+}
+
+function renderUnifiedModelPicker() {
+  const root = $("#channel-picker");
+  root.querySelector(".unified-model-picker")?.remove();
+  const selectedGroups = new Set($$("#channel-picker input[data-group]:checked").map(input => Number(input.dataset.registry)));
+  const families = new Map();
+  for (const group of state.candidates) {
+    const groupId = group.registry_group_id || group.registry_channel_id;
+    if (!selectedGroups.has(groupId)) continue;
+    const groupFamilies = group.group_families || group.models.map(model => model.family || model.catalog_model).filter(Boolean);
+    for (const item of group.models.filter(model => model.eligible && groupFamilies.includes(model.family || model.catalog_model))) {
+      const family = item.family || item.catalog_model || "未标注家族";
+      if (!families.has(family)) families.set(family, new Map());
+      families.get(family).set(`${item.model}:${item.protocol}`, item);
+    }
+  }
+  const fieldset = text("fieldset", "", "panel unified-model-picker");
+  fieldset.append(text("legend", "家族代表模型（自动选择）"));
+  if (!families.size) {
+    fieldset.append(text("p", "先选择倍率分组，再为每个模型家族选择一个统一模型。", "muted"));
+    root.append(fieldset);
+    return;
+  }
+  for (const [family, options] of [...families].sort(([a], [b]) => a.localeCompare(b))) {
+    const label = text("label", "");
+    label.append(document.createTextNode(`${family} 家族`));
+    const select = document.createElement("select");
+    select.dataset.family = family;
+    const values = [...options.values()];
+    let selected = state.timetableModels?.[family];
+    if (!selected) {
+      selected = values.find(item => [...state.selectedTargetKeys || []].some(key => key.endsWith(`:${item.model}:${item.protocol}`)));
+    }
+    if (!selected || !values.some(item => item.model === selected.model && item.protocol === selected.protocol)) selected = values[0];
+    select.replaceChildren(...values.map(item => new Option(`${item.label || item.model} · ${item.model} / ${item.protocol}`, JSON.stringify(item))));
+    select.value = JSON.stringify(selected);
+    state.timetableModels = {...(state.timetableModels || {}), [family]: selected};
+    select.addEventListener("change", () => {
+      state.timetableModels[family] = JSON.parse(select.value);
+      updateTimetablePreview();
+    });
+    label.append(select);
+    fieldset.append(label);
+  }
+  root.append(fieldset);
 }
 
 function renderLayeredRun(root, run) {
@@ -264,9 +339,12 @@ function renderLayeredRun(root, run) {
   root.append(controls);
   for (const slot of run.slots || []) {
     const card = text("article", "", "panel"); const evidence = slot.summary || {}, score = evidence.score || {};
-    card.append(text("h3", `${slot.slot} · ${publicChannelLabel(state.candidates.find((item) => item.registry_channel_id === slot.registry_channel_id) || {registry_channel_id: slot.registry_channel_id})} · ${slot.model}/${slot.protocol}`));
+    const group = state.candidates.find((item) => (item.registry_group_id || item.registry_channel_id) === slot.registry_channel_id);
+    card.append(text("h3", `${slot.slot} · ${multiplierGroupLabel(group || {group_family: slot.group_family, group_multiplier: slot.group_multiplier})} · 上游 ${slot.source_channel_name || group?.source_channel_name || group?.name || "未知"} · ${slot.model}/${slot.protocol}`));
     card.append(text("p", `费用估算 USD ${evidence.fees?.estimated_usd ?? "unknown"} · reasoning 用量见导出；不设每日金额上限`));
-    card.append(text("p", `${slot.status}${slot.reason ? " · " + slot.reason : ""} · 计划 ${evidence.planned ?? (slot.method === "canary" ? 192 : slot.method === "modeltrace" ? 3 : 1)} · 尝试 ${evidence.attempted ?? 0} · 有效 ${evidence.valid ?? 0} · 无效 ${evidence.invalid ?? 0} · unknown ${evidence.unknown ?? 0} · not_run ${evidence.not_run ?? "未测"}`));
+    const methodLabel = {modeltrace: "糖果题", nerfed: "算法策略题", canary: "Canary", health: "探活"}[slot.method] || slot.method;
+    const planned = evidence.planned ?? (slot.method === "canary" ? 192 : 1);
+    card.append(text("p", `${methodLabel} · ${slot.status}${slot.reason ? " · " + slot.reason : ""} · 计划 ${planned} · 尝试 ${evidence.attempted ?? 0} · 有效 ${evidence.valid ?? 0} · 无效 ${evidence.invalid ?? 0} · unknown ${evidence.unknown ?? 0} · not_run ${evidence.not_run ?? "未测"}`));
     if (slot.method === "canary") {
       card.append(text("p", `当前成绩 ${percent(score.score)}（${score.correct ?? 0}/${score.total ?? 192}）· ${score.status || "incomplete"} · baseline ${evidence.baseline_id ?? "未选定，能力未评估"}`));
       if (score.comparison) card.append(text("p", JSON.stringify(score.comparison)));
@@ -275,6 +353,10 @@ function renderLayeredRun(root, run) {
         if (!label) return;
         try { const result = await api("/api/baselines", {method:"POST", body:JSON.stringify({slot_key:slot.slot_key,label})}); toast(`baseline #${result.id} 已锁定；编辑计划可显式选择`); } catch (error) { toast(error.message); }
       }));
+    } else if (score.strategy_id?.startsWith("ability-")) {
+      const correct = score.correct ?? Object.values(score.outcomes || {}).filter(Boolean).length;
+      card.append(text("p", `能力题成绩 ${correct}/${planned} · ${score.status || "incomplete"} · baseline ${evidence.baseline_id ?? "未选定"}`));
+      if (score.comparison) card.append(text("p", JSON.stringify(score.comparison)));
     } else if (score.source_verdict) card.append(text("p", `行为线索 ${score.source_verdict} · ${score.prediction || "证据不足"} · calibration unvalidated`));
     if (evidence.review_suggestion) card.append(text("p", `${evidence.incident_id} · ${evidence.review_suggestion}`));
     if (slot.registry_channel_id && slot.method !== "health") {
@@ -289,10 +371,20 @@ function renderLayeredRun(root, run) {
 
 function timetableGridTimes() { return Array.from({length: 144}, (_, i) => `${String(Math.floor(i / 6)).padStart(2, "0")}:${String(i % 6 * 10).padStart(2, "0")}`); }
 function selectedTimetableTargets() {
-  return $$("#channel-picker input[data-registry]:checked").map(input => {
-    const entry = JSON.parse(input.closest("article").querySelector('select[data-model="gpt-6-astra"]').value);
-    return {registry_channel_id: Number(input.dataset.registry), model: "gpt-6-astra", protocol: "responses", model_id: entry.model_id};
-  });
+  const result = [];
+  for (const input of $$("#channel-picker input[data-group]:checked")) {
+    const groupId = Number(input.dataset.registry);
+    const group = state.candidates.find(item => (item.registry_group_id || item.registry_channel_id) === groupId);
+    if (!group) continue;
+    const families = new Set(group.group_families || group.models.filter(item => item.eligible).map(item => item.family || item.catalog_model || "未标注家族"));
+    for (const family of families) {
+      const entry = state.timetableModels?.[family];
+      if (entry && group.models.some(item => item.eligible && item.model === entry.model && item.protocol === entry.protocol)) {
+        result.push({registry_group_id: groupId, model_family: family, model: entry.model, protocol: entry.protocol, model_id: entry.model_id});
+      }
+    }
+  }
+  return result;
 }
 function renderTimetable() {
   const times = timetableGridTimes(), table = $("#timetable-grid");
@@ -307,13 +399,13 @@ function renderTimetable() {
         const label = text("label", ""), input = document.createElement("input");
         input.type = "checkbox"; input.dataset.method = method; input.dataset.clock = clock;
         input.checked = state.timetable[method + "_times"].includes(clock);
-        input.setAttribute("aria-label", `MT / Nerfed ${clock}`);
+        input.setAttribute("aria-label", `能力题双轨 ${clock}`);
         input.addEventListener("change", () => {
           const key = method + "_times", selected = new Set(state.timetable[key]);
           input.checked ? selected.add(clock) : selected.delete(clock);
           state.timetable.modeltrace_times = [...selected].sort(); state.timetable.nerfed_times = [...state.timetable.modeltrace_times]; updateTimetablePreview();
         });
-        label.append(input, document.createTextNode("MT / N")); cell.append(label, document.createElement("br"));
+        label.append(input, document.createTextNode("能力题")); cell.append(label, document.createElement("br"));
       }
       row.append(cell);
     }
@@ -322,7 +414,7 @@ function renderTimetable() {
   table.replaceChildren(head, body);
   const tools = $("#timetable-tools"); tools.replaceChildren();
   for (const method of ["modeltrace"]) {
-    const group = document.createElement("fieldset"); group.append(text("legend", "MT / Nerfed 同步采样时刻"));
+    const group = document.createElement("fieldset"); group.append(text("legend", "能力题双轨同步采样时刻"));
     const actions = text("div", "", "actions");
     const select = chosen => {state.timetable = {modeltrace_times: [...chosen], nerfed_times: [...chosen]}; renderTimetable(); updateTimetablePreview();};
     actions.append(action("全选", () => select([...times])), action("清空", () => select([])), action("恢复默认", () => select([...state.timetableDefaults.modeltrace_times])), action("仅整点", () => select(times.filter((_, i) => i % 6 === 0))));
@@ -341,11 +433,12 @@ async function updateTimetablePreview() {
   try {
     const p = await api("/api/timetable/preview", {method: "POST", body: JSON.stringify({name: "计划预览", daily_times: "00:00", timezone: $("#schedule-timezone").value, targets, plan_version: "layered-integrity-v3", layered_config: state.timetable})});
     if (generation !== state.previewGeneration) return;
-    $("#timetable-preview").textContent = `${p.date} · ${p.channels} 渠道 · MT / Nerfed 每轮各 3 题 · 首次 ${p.initial_requests} 次，含断联重试最多 ${p.max_requests} 次${p.max_requests === 0 ? " · 未安排采样" : ""}`;
+    $("#timetable-preview").textContent = `${p.date} · ${p.channels} 个倍率分组 · ${p.targets} 个统一模型目标 · 每轮糖果题、算法策略题各 1 题 · 最多 ${state.timetableMaxConcurrentProbes} 个倍率分组并发 · 首次 ${p.initial_requests} 次，含断联重试最多 ${p.max_requests} 次${p.max_requests === 0 ? " · 未安排采样" : ""}`;
   } catch (error) {if (generation === state.previewGeneration) $("#timetable-preview").textContent = error.message;}
 }
 function reportMultiplier(item) {
-  const labels = {canary: "Canary", modeltrace: "ModelTrace", nerfed: "Nerfed", "nerfed-api": "Nerfed API"};
+  const legacy = item.canary || Object.hasOwn(item.method_multipliers || {}, "canary");
+  const labels = {canary: "Canary", modeltrace: legacy ? "ModelTrace" : "糖果题", nerfed: "算法策略题", "nerfed-api": "Nerfed API"};
   const multipliers = Object.entries(item.method_multipliers || {}).sort(([a], [b]) => a.localeCompare(b));
   const fmt = value => value == null ? "未记录" : `${value}x`;
   const values = multipliers.map(([, value]) => value);
@@ -375,30 +468,31 @@ function reportEvidence(item, synthetic, period = false) {
   details.append(text("pre", JSON.stringify({canary: item.canary, modeltrace: item.modeltrace, calibration_status: item.calibration_status, ...(synthetic ? {synthetic: true} : {})}, null, 2)));
   return details;
 }
-function recordIdentity(item) {return `${item.run_id}:${item.scheduled_at_utc}:${item.registry_channel_id}`;}
+function recordIdentity(item) {return `${item.run_id}:${item.scheduled_at_utc}:${item.registry_channel_id}:${item.model || ""}:${item.protocol || ""}`;}
 function renderTimetableOverview(root, data) {
   const channels = new Map(), times = new Map();
   for (const item of data.rows) {
-    if (!channels.has(item.registry_channel_id)) channels.set(item.registry_channel_id, new Set());
-    channels.get(item.registry_channel_id).add(item.channel_name);
+    const groupId = item.registry_group_id || item.registry_channel_id;
+    if (!channels.has(groupId)) channels.set(groupId, new Set());
+    channels.get(groupId).add((item.source_channel_name || item.channel_name || "") + " · " + (item.group_label || `${item.group_family || "未标注家族"} · ${item.group_multiplier ?? item.channel_multiplier ?? "?"}x`));
     const key = `${item.date}:${item.timezone}:${item.scheduled_at_utc}`;
     if (!times.has(key)) times.set(key, {item, cells: new Map()});
     const cells = times.get(key).cells;
-    if (!cells.has(item.registry_channel_id)) cells.set(item.registry_channel_id, []);
-    cells.get(item.registry_channel_id).push(item);
+    if (!cells.has(groupId)) cells.set(groupId, []);
+    cells.get(groupId).push(item);
   }
   const ids = [...channels.keys()].sort((a, b) => a - b), scroll = text("div", "", "local-scroll");
   const table = document.createElement("table"); table.className = "detail-table timetable-overview";
   table.style.minWidth = `${185 + ids.length * 260}px`;
   const head = document.createElement("thead"), h = document.createElement("tr"); h.append(text("th", "计划时刻（时区）"));
-  for (const id of ids) h.append(text("th", publicChannelLabel({id, name: [...channels.get(id)].join(" / "), channel_multiplier: data.rows.find((item) => item.registry_channel_id === id)?.channel_multiplier})));
+  for (const id of ids) h.append(text("th", [...channels.get(id)].join(" / ")));
   head.append(h); const body = document.createElement("tbody");
   for (const {item, cells} of [...times.values()].sort((a, b) => a.item.scheduled_at_utc - b.item.scheduled_at_utc || a.item.timezone.localeCompare(b.item.timezone))) {
     const tr = document.createElement("tr"), time = document.createElement("th"); time.scope = "row";
     const [date, clock] = item.scheduled_at.split("T");
     time.append(text("p", clock || item.scheduled_at), text("small", date), text("small", item.timezone)); tr.append(time);
     for (const id of ids) {
-      const td = document.createElement("td"), records = cells.get(id) || [];
+        const td = document.createElement("td"), records = cells.get(id) || [];
       if (!records.length) td.append(text("p", "无符合筛选的采样记录", "muted"));
       for (const record of records) {
         const cell = text("article", "", `timetable-cell state-${record.state}`); cell.dataset.record = recordIdentity(record);
@@ -429,9 +523,19 @@ function renderTimetableReport(root, data, run = null, view = "detail") {
   for (const item of data.rows) {
     const row = document.createElement("tr"); row.dataset.channel = item.registry_channel_id; row.dataset.record = recordIdentity(item);
     const time = document.createElement("td"); time.append(text("p", item.scheduled_at), text("p", item.sampling_period), text("small", `${item.timezone} · ${data.synthetic ? "演示" : "Run"} ${item.run_id}`));
-    const channel = text("td", publicChannelLabel(item));
+    const channel = text("td", `${item.group_family || "未标注家族"} · ${item.group_multiplier ?? item.channel_multiplier ?? "?"}x · 上游 ${item.source_channel_name || item.channel_name || "未知"}`);
+    channel.append(text("small", `${item.family || "未标注家族"} · ${item.model_label || item.model || "未知模型"} · ${item.model || "未知模型"}/${item.protocol || "未知协议"}`));
     channel.append(reportMultiplierEvidence(item));
     const decision = text("td", item.conclusion?.label || item.status);
+    if (item.modeltrace?.question_result || item.nerfed?.question_result) {
+      for (const [title, result] of [["糖果题", item.modeltrace], ["算法策略题", item.nerfed]]) {
+        if (result) decision.append(text("p", title + " · " + result.label));
+      }
+    }
+    if (item.round_card_status) {
+      const delivery = {pending:"待发送",sending:"发送中",sent:"已送达",disabled:"未发送",failed_or_unconfirmed:"失败或送达未确认"};
+      decision.append(text("small", "飞书轮报 · " + delivery[item.round_card_status]));
+    }
     if (item.canary) {
       appendCanaryReport(decision, item, data.synthetic);
       decision.append(text("p", item.modeltrace.label), reportEvidence(item, data.synthetic));
@@ -526,8 +630,20 @@ async function openSchedule(schedule = null) {
   const config = schedule?.layered_config || {};
   state.baselineIds = {...(config.baseline_ids ?? {})};
   state.timetable = {modeltrace_times: [...(config.modeltrace_times ?? state.timetableDefaults.modeltrace_times)], nerfed_times: [...(config.nerfed_times ?? config.modeltrace_times ?? state.timetableDefaults.nerfed_times)]};
+  state.timetableModels = {};
+  for (const key of Object.keys(config.target_bindings || {})) {
+    const decoded = key.split(":");
+    if (decoded.length < 3) continue;
+    const model = decoded.slice(1, -1).join(":");
+    const protocol = decoded.at(-1);
+    const candidate = state.candidates.flatMap(group => group.models || []).find(item => item.model === model && item.protocol === protocol);
+    const family = candidate?.family || candidate?.catalog_model;
+    if (family && candidate) state.timetableModels[family] = candidate;
+  }
   renderTimetable();
-  renderChannelPicker(schedule?.channel_ids || [], config.registry_channel_ids || []);
+  const targetSelected = Object.keys(config.target_bindings || {});
+  const selectedGroups = config.group_ids || config.registry_channel_ids || [];
+  renderChannelPicker(schedule?.channel_ids || [], selectedGroups, targetSelected);
   $("#schedule-error").textContent = "";
   $("#schedule-dialog").showModal();
 }

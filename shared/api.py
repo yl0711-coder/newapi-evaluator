@@ -1,8 +1,11 @@
+import json
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .config import DATA_DIR
 from .registry import Conflict, RegistryError, get_registry
 from .importer import extract
 from .channel_protocol import ProtocolProfile, UPSTREAM_TYPES, CHANNEL_TYPES, SOURCE_TYPES
@@ -49,6 +52,47 @@ def resolve(selection: Selection) -> dict:
 @router.get("/protocol-options")
 async def protocol_options():
     return {"upstream_types": UPSTREAM_TYPES, "channel_types": CHANNEL_TYPES, "source_types": SOURCE_TYPES}
+
+
+class InventoryGroup(BaseModel):
+    name: str
+    family: str = ""
+    source_id: int
+    multiplier: float | None = Field(gt=0, allow_inf_nan=False)
+
+
+class InventoryChannel(BaseModel):
+    id: int
+    name: str
+    base_url: str
+    groups: list[InventoryGroup]
+    source_ids: list[int] = []
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_public_url(cls, value: str) -> str:
+        parts = urlsplit(value)
+        if (parts.scheme not in {"http", "https"} or not parts.hostname
+                or parts.username is not None or parts.password is not None or parts.query or parts.fragment):
+            raise ValueError("无效的渠道地址")
+        return value
+
+
+class SourceInventory(BaseModel):
+    updated_at: str | None
+    channels: list[InventoryChannel]
+
+
+@router.get("/source-inventory", response_model=SourceInventory)
+async def source_inventory():
+    """Read the locally refreshed metadata snapshot without contacting the source."""
+    try:
+        with (DATA_DIR / "source-inventory.json").open(encoding="utf-8") as handle:
+            return SourceInventory.model_validate(json.load(handle))
+    except FileNotFoundError:
+        return {"updated_at": None, "channels": []}
+    except (ValueError, OSError):
+        raise HTTPException(503, "从库清单读取失败，请检查快照") from None
 
 
 @router.get("/channels")
