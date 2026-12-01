@@ -107,3 +107,9 @@ class IntegrityScoringTests(unittest.TestCase):
             # also fail, while not_run separately exposes missing collection.
             self.assertEqual(scored["invalid"], 192)
             self.assertEqual(scored["not_run"], 191)
+
+    def test_algorithm_unique_false_is_not_correct(self):
+        manifest = get_strategy("ability")
+        value = project_observation(manifest, "algorithm-strategy",
+                                    {"text": '{"策略是否正确":true,"加入下一项后乘积可能变小":false,"整个数组一定最优":true,"最优子数组一定唯一":true}'})
+        self.assertFalse(value['correct'])

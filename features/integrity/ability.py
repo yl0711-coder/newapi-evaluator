@@ -39,4 +39,4 @@ def grade(probe_id, text):
                 "allocation_correct": fits, "correct": fits and n == minimum()}
     verdict, decrease, optimal, unique_optimum = (values[k] for k in fields)
     return {"strategy_correct": verdict, "reason_correct": not decrease and optimal,
-            "unique_correct": not unique_optimum, "correct": verdict and not decrease and optimal}
+            "unique_correct": not unique_optimum, "correct": verdict and not decrease and optimal and not unique_optimum}

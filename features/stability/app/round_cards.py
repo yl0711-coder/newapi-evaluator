@@ -11,7 +11,7 @@ from shared.registry import get_registry, RegistryError
 from shared.redaction import scrub
 from . import storage, timetable
 
-SECTIONS = ("糖果数不为 21", "策略判断错误", "糖果取法错误", "算法理由错误", "格式不合规", "请求异常或未测")
+SECTIONS = ("糖果数不为 21", "策略判断错误", "糖果取法错误", "算法理由错误", "唯一性判断错误", "格式不合规", "请求异常或未测")
 
 
 def freeze_labels(registry, config):
@@ -34,7 +34,7 @@ def freeze_labels(registry, config):
 
 def question_issue(method, status, result):
     if status != "completed" or not result.get("valid"):
-        return SECTIONS[4] if result.get("invalid_reason") == "answer_format" else SECTIONS[5]
+        return SECTIONS[5] if result.get("invalid_reason") == "answer_format" else SECTIONS[6]
     if method == "modeltrace":
         if result.get("count_correct") is False:
             return SECTIONS[0]
@@ -56,19 +56,23 @@ def cards(slots):
         group = slot["registry_channel_id"]
         key = f"{group}:{slot['model']}:{slot['protocol']}"
         identity = slot["snapshot"].get("card_labels", {}).get(key, f"倍率分组 #{group}")
-        result = slot["summary"].get("question_result", {})
+        summary = slot["summary"]
+        result = summary.get("question_result", {})
         candy = slot["method"] == "modeltrace"
         topic = "糖果题" if candy else "算法策略题"
         issue = question_issue(slot["method"], slot["status"], result)
-        if result.get("cross_round_status") == "degraded":
-            cross_loss.append(identity)
+        if summary.get("cross_round", {}).get("status") == "degraded":
+            baseline = summary["cross_round"].get("baseline_due")
+            cross_loss.append(identity + (f"（基线 {baseline}）" if baseline is not None else "（基线未知）"))
         if issue is not None:
             if issue == SECTIONS[0]:
                 value = result.get("candy_total")
                 identity += f"（回答 {value if value is not None else '超出记录范围'}）"
-            elif issue in SECTIONS[4:]:
+            elif issue in SECTIONS[5:]:
                 identity += f"（{topic}）"
             sections[issue].append(identity)
+        if result.get("unique_correct") is False:
+            sections["唯一性判断错误"].append(identity)
     targets = {(s["registry_channel_id"],s["model"],s["protocol"]) for s in slots}
     summary = f"{first['budget_date']} {first['clock']} {first['snapshot']['timezone']} · 计划 #{first['schedule_id']} · {len(targets)} 个目标"
     overview = "　".join(f"{k} **{len(v)}**" for k,v in sections.items() if v) or "**全部通过**"

@@ -19,4 +19,22 @@ class CacheAcceptanceTests(unittest.TestCase):
   self.assertEqual(conclude(mode='quick',candidate=rows,reference_ok=True,complete=True)['label'],'高缓存档通过')
   bad=rows[:1]+[parse_completed_event(ev(100,0),1001,'continuation')]+rows[2:]
   self.assertEqual(conclude(mode='quick',candidate=bad,reference_ok=True,complete=True)['label'],'对应档位未通过')
+ def test_formal_requires_sessions_and_reference(self):
+  e=lambda c:{'type':'response.completed','response':{'status':'completed','usage':{'input_tokens':100,'input_tokens_details':{'cached_tokens':c}}}}
+  from features.admission.cache_acceptance import evaluate_sessions
+  bad=evaluate_sessions('formal',[[e(0),e(99)]],[],reference_ok=True,prefix_ok=True)
+  self.assertEqual(bad['label'],'待复测'); self.assertFalse(bad['evidence_complete'])
+ def test_formal_excludes_each_session_cold_start(self):
+  e=lambda c:{'type':'response.completed','response':{'status':'completed','usage':{'input_tokens':100,'input_tokens_details':{'cached_tokens':c}}}}
+  from features.admission.cache_acceptance import evaluate_sessions
+  candidate=[[e(0)]+[e(98)]*8 for _ in range(3)]; reference=[[e(0)]+[e(98)]*3 for _ in range(2)]
+  result=evaluate_sessions('formal',candidate,reference,reference_ok=True,prefix_ok=True)
+  self.assertEqual(result['valid_continuations'],24); self.assertAlmostEqual(result['continuation_rate'],.98)
+ def test_prefix_evidence_is_structurally_checked(self):
+  from features.admission.cache_acceptance import validate_session_prefixes
+  evidence = [{"previous_input": ["system", "user"], "current_input": ["system", "user", "assistant"],
+               "fixed_fingerprint": "same", "previous_fingerprint": "same"}]
+  self.assertTrue(validate_session_prefixes(evidence, 1))
+  evidence[0]["current_input"] = ["user"]
+  self.assertFalse(validate_session_prefixes(evidence, 1))
 if __name__=='__main__':unittest.main()

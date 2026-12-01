@@ -13,7 +13,7 @@ from shared.api import Selection
 from shared.registry import Conflict, RegistryError, get_registry
 from . import feishu, main as engine, reporting, storage
 from .jobs import AdmissionManager
-from .cache_acceptance import build_plan, conclude, parse_completed_event, validate_prefix, MODES
+from .cache_acceptance import build_plan, conclude, parse_completed_event, validate_prefix, MODES, evaluate_sessions
 from features.token_usage.transport import run_paired_check
 from features.protocol_admission.api import app as protocol_app
 
@@ -212,8 +212,11 @@ class CacheAcceptanceEvaluateInput(BaseModel):
     mode: Literal["quick", "formal", "fixed_account"] = "quick"
     candidate_events: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
     reference_events: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    candidate_sessions: list[list[dict[str, Any]]] = Field(default_factory=list, max_length=8)
+    reference_sessions: list[list[dict[str, Any]]] = Field(default_factory=list, max_length=8)
+    prefix_evidence: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
     reference_ok: bool = False
-    prefix_ok: bool = True
+    prefix_ok: bool = False
     complete: bool = False
 
 
@@ -224,6 +227,16 @@ async def evaluate_cache_acceptance(body: CacheAcceptanceEvaluateInput):
     This is intentionally an evidence endpoint. It does not send upstream
     requests, accept credentials, or turn a result into a channel decision.
     """
+    # Formal evidence must preserve session boundaries.  The legacy flat event
+    # shape cannot prove which events were cold starts, so it is incomplete even
+    # when a caller supplies optimistic completion booleans.
+    if body.mode == "formal" and not body.candidate_sessions:
+        return evaluate_sessions(body.mode, [], [], reference_ok=False, prefix_ok=False)
+    if body.candidate_sessions or body.reference_sessions:
+        return evaluate_sessions(body.mode, body.candidate_sessions, body.reference_sessions,
+                                 reference_ok=body.reference_ok,
+                                 prefix_ok=body.prefix_ok and bool(body.prefix_evidence),
+                                 prefix_evidence=body.prefix_evidence or None)
     candidate = [parse_completed_event(event, index, "cold_start" if index == 0 else "continuation")
                  for index, event in enumerate(body.candidate_events)]
     conclusion = conclude(mode=body.mode, candidate=candidate, reference_ok=body.reference_ok,

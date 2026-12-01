@@ -112,6 +112,52 @@ def build_plan(mode: str) -> dict[str, Any]:
             "candidate_requests": 4, "reference_requests": 0, "minimum_requests": 4, "interval_seconds": 5}
 
 
+def validate_session_prefixes(evidence: list[dict[str, Any]], expected_sessions: int) -> bool:
+    if len(evidence) != expected_sessions:
+        return False
+    for item in evidence:
+        if not isinstance(item, dict):
+            return False
+        try:
+            valid, _ = validate_prefix(item["previous_input"], item["current_input"],
+                                       fixed_fingerprint=item["fixed_fingerprint"],
+                                       previous_fingerprint=item["previous_fingerprint"])
+        except (KeyError, TypeError):
+            return False
+        if not valid:
+            return False
+    return True
+
+
+def evaluate_sessions(mode: str, candidate_sessions: list[list[dict[str, Any]]], reference_sessions: list[list[dict[str, Any]]], *, reference_ok: bool, prefix_ok: bool, prefix_evidence: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    plan = build_plan(mode)
+    expected_candidate = (plan["candidate_sessions"], plan["candidate_turns"])
+    expected_reference = (plan["reference_sessions"], plan["reference_turns"])
+    if prefix_evidence is not None:
+        prefix_ok = prefix_ok and validate_session_prefixes(
+            prefix_evidence, expected_candidate[0] + expected_reference[0])
+    candidate = []
+    reference = []
+    shape_ok = len(candidate_sessions) == expected_candidate[0] and all(len(session) == expected_candidate[1] for session in candidate_sessions)
+    ref_shape_ok = len(reference_sessions) == expected_reference[0] and all(len(session) == expected_reference[1] for session in reference_sessions)
+    for session_index, session in enumerate(candidate_sessions):
+        for turn_index, event in enumerate(session):
+            sample = parse_completed_event(event, session_index * 1000 + turn_index, "cold_start" if turn_index == 0 else "continuation")
+            candidate.append(sample)
+    for session_index, session in enumerate(reference_sessions):
+        for turn_index, event in enumerate(session):
+            reference.append(parse_completed_event(event, session_index * 1000 + turn_index, "cold_start" if turn_index == 0 else "continuation"))
+    usable_reference = mode == "fixed_account" or (ref_shape_ok and reference_ok and all(sample.valid for sample in reference))
+    complete = shape_ok and (mode == "fixed_account" or ref_shape_ok) and all(sample.valid for sample in candidate + reference)
+    result = conclude(mode=mode, candidate=candidate, reference_ok=usable_reference, complete=complete, prefix_ok=prefix_ok)
+    result.update(candidate_sessions=len(candidate_sessions), reference_sessions=len(reference_sessions),
+                  candidate_samples=len(candidate), reference_samples=len(reference),
+                  expected_candidate_sessions=expected_candidate[0], expected_candidate_turns=expected_candidate[1],
+                  expected_reference_sessions=expected_reference[0], expected_reference_turns=expected_reference[1],
+                  evidence_complete=complete, reference_shape_ok=ref_shape_ok, candidate_shape_ok=shape_ok)
+    return result
+
+
 def conclude(*, mode: str, candidate: list[UsageSample], reference_ok: bool, complete: bool, prefix_ok: bool = True) -> dict[str, Any]:
     continuation = [s for s in candidate if s.kind == "continuation"]
     rate = weighted_rate(continuation)

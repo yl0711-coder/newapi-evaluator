@@ -7,7 +7,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from shared.registry import get_registry
-from . import timetable
+from . import timetable, storage
 from .round_cards import question_issue
 from .timetable_contract import manifest_id
 from features.integrity.conclusions import conclusion
@@ -34,6 +34,10 @@ def method_result(slot):
               "reason": slot["reason"], "baseline_id": summary.get("baseline_id"),
               "slot_key": slot["slot_key"], "sampling_started_at": summary.get("sampling_started_at"),
               "sampling_finished_at": summary.get("sampling_finished_at"), "scheduled_at_utc": slot.get("due"), "fees": summary.get("fees", {})}
+    result["manifest_hash"] = score.get("manifest_hash") or summary.get("manifest_hash")
+    target_snapshot = slot.get("target_snapshot") or {}
+    result["target_identity"] = tuple(target_snapshot.get(key) for key in (
+        "connection_fingerprint", "mapping_revision", "model", "protocol"))
     if slot["status"] in {"pending", "running"} and time.time() < slot.get("deadline", 0):
         if result["attempted"]:
             return {**result, "label": f"采样中 · 已尝试 {result['attempted']}/{planned}", "state": "sampling"}
@@ -72,20 +76,7 @@ def method_result(slot):
     return {**result, "label": f"{correct}/{planned} · 变化未确认，需复核", "state": "review"}
 
 
-def cross_round_result(current, previous):
-    """Compare the two fixed v3 questions across adjacent complete rounds."""
-    if not previous or current.get("state") not in {"observed", "review"}:
-        return {"status": "unavailable", "baseline_due": None}
-    old, new = previous.get("question_result") or {}, current.get("question_result") or {}
-    if not old.get("valid") or not new.get("valid"):
-        return {"status": "unavailable", "baseline_due": previous.get("scheduled_at_utc")}
-    if current.get("question_result", {}).get("probe_id") == "candy-anchor":
-        old_pass, new_pass = old.get("correct") is True and old.get("candy_total") == 21, new.get("correct") is True and new.get("candy_total") == 21
-    else:
-        old_pass, new_pass = old.get("correct") is True, new.get("correct") is True
-    if old_pass and not new_pass:
-        return {"status": "degraded", "baseline_due": previous.get("scheduled_at_utc"), "baseline_pass": True, "current_pass": False}
-    return {"status": "stable" if old_pass == new_pass else "changed", "baseline_due": previous.get("scheduled_at_utc"), "baseline_pass": old_pass, "current_pass": new_pass}
+from .cross_round import compare as cross_round_result
 
 
 def table_rows(slots):
@@ -99,8 +90,19 @@ def table_rows(slots):
     labels = {"degraded": "疑似能力下降", "review": "需复核", "reference_missing": "参照不足", "incomplete": "未完成 / 未测", "observed": "正常观测", "waiting": "待采样", "sampling": "采样中"}
     ordered_groups = sorted(grouped.items(), key=lambda item: item[0][1])
     previous_by_target = {}
-    for (run_id, due, channel_id, model, protocol), _methods in ordered_groups:
-        previous_by_target[(channel_id, model, protocol)] = previous_by_target.get((channel_id, model, protocol))
+    def historical_previous(example, method):
+        """Load the latest completed occurrence for this schedule and fixed scorer."""
+        with get_registry().connect() as conn:
+            row = conn.execute(
+                """SELECT * FROM integrity_sampling_occurrences
+                   WHERE schedule_id=? AND registry_channel_id=? AND model=? AND protocol=?
+                     AND method=? AND due<? AND status IN ('completed','partially_completed')
+                   ORDER BY due DESC LIMIT 1""",
+                (example.get("schedule_id", 0), example["registry_channel_id"], example.get("model", ""),
+                 example.get("protocol", ""), method, example["due"])).fetchone()
+        if row is None:
+            return None
+        return method_result(timetable.decode(row))
     for (_, due, channel_id, model, protocol), methods in ordered_groups:
         example = next(iter(methods.values()))
         snapshot = example["snapshot"]
@@ -108,10 +110,17 @@ def table_rows(slots):
         zone = ZoneInfo(timezone)
         method_names = timetable.METHODS if example["slot_key"].startswith("sampling-v3:") else ("canary", "modeltrace")
         results = {m: method_result(methods.get(m)) for m in method_names}
-        target = (channel_id, model, protocol)
+        target = (example.get("schedule_id", 0), channel_id, model, protocol)
         previous = previous_by_target.get(target)
         for method, result in results.items():
-            result["cross_round"] = cross_round_result(result, previous.get(method) if previous else None)
+            prior = previous.get(method) if previous else historical_previous(example, method)
+            result["cross_round"] = cross_round_result(result, prior)
+            raw = methods.get(method)
+            if raw is not None:
+                raw_summary = dict(raw["summary"])
+                raw_summary["cross_round"] = result["cross_round"]
+                with get_registry().connect() as persist_conn:
+                    persist_conn.execute("UPDATE integrity_sampling_occurrences SET summary_json=? WHERE slot_key=?", (storage.dumps(raw_summary), raw["slot_key"]))
         previous_by_target[target] = results
         displays = []
         for method, slot in methods.items():
@@ -166,7 +175,7 @@ def table_rows(slots):
                              if result and result.get("cross_round", {}).get("status") == "degraded"]
                 if degraded:
                     decision.update(state="degraded", label="跨轮疑似能力下降：" + "、".join(degraded))
-                elif all(result.get("cross_round", {}).get("status") == "stable" for result in results.values()):
+                elif all(g.get("correct") is True for g in grades) and all(result.get("cross_round", {}).get("status") == "stable" for result in results.values()):
                     decision["cross_round"] = "stable"
                     decision["label"] = "两题通过 · 跨轮稳定"
             rows[-1].update(conclusion=decision, state=decision["state"], status=decision["label"],

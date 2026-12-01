@@ -369,6 +369,11 @@ def send_guard(slot):
             ORDER BY o.priority,o.deadline,o.last_probe,o.registry_channel_id,o.due LIMIT 64""", (time.time(), time.time()))
         order = lambda r: (r["priority"], r["deadline"], r["last_probe"], r["registry_channel_id"], r["due"])
         for other in candidates:
+            # Priority fencing is scoped to one multiplier group.  A pending
+            # probe from another group must not invalidate a permit selected by
+            # the independent-group dispatcher.
+            if other["registry_channel_id"] != slot["registry_channel_id"]:
+                continue
             if order(other) >= order(row):
                 break
             if selected(other, other):

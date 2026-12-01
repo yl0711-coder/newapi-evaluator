@@ -6,6 +6,7 @@ import json
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+from dataclasses import replace
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -66,6 +67,25 @@ def strategy(method):
 @lru_cache(maxsize=3)
 def fixed_requests(method):
     return retries.requests(strategy(method), timetable.DEFAULTS)
+
+
+def frozen_job_requests(job, current_requests):
+    """Rehydrate a queued legacy job's immutable request identities.
+
+    A resumed job must use the request IDs, token reservations and identity
+    hashes persisted when it was queued.  Current code may have changed its
+    scorer or retry policy, so rebuilding those values would either resend a
+    different request or trigger ``request_identity_changed``.
+    """
+    frozen = {item["request_id"]: item for item in job.get("request_manifest", [])}
+    if not frozen:
+        raise ValueError("legacy_manifest_incompatible")
+    if {request.request_id for request in current_requests} != set(frozen):
+        raise ValueError("legacy_manifest_incompatible")
+    return [replace(request, input_tokens_reserved=frozen[request.request_id]["input_tokens_reserved"],
+                    output_tokens_reserved=frozen[request.request_id]["output_tokens_reserved"],
+                    identity_hash=frozen[request.request_id]["identity_hash"])
+            for request in current_requests]
 
 
 def store():
@@ -241,6 +261,8 @@ async def execute_probe(slot, *, sender=None):
         refresh_run(slot["run_id"])
         return
     try:
+        if job is not None:
+            requests = frozen_job_requests(job, requests)
         if job is None:
             with get_registry().connect() as conn:
                 day = conn.execute("SELECT limits_json,budget_timezone FROM integrity_sampling_days WHERE run_id=?", (slot["run_id"],)).fetchone()
@@ -273,7 +295,8 @@ async def execute_probe(slot, *, sender=None):
             publish(slot, ledger.job(job["job_id"]))
         raise
     except (ValueError, RegistryError, KeyError) as exc:
-        timetable.update_slot(slot["slot_key"], "failed", reason=type(exc).__name__)
+        reason = str(exc) if str(exc) == "legacy_manifest_incompatible" else type(exc).__name__
+        timetable.update_slot(slot["slot_key"], "failed", reason=reason)
         refresh_run(slot["run_id"])
 
 

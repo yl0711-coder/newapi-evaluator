@@ -36,6 +36,14 @@ class TimetableContractTests(unittest.TestCase):
             self.assertEqual((p['initial_requests'], p['max_requests']), (480, 1920))
             self.assertEqual(p['max_retries'], 3)
 
+    def test_legacy_job_reuses_frozen_request_identity(self):
+        requests = executor.fixed_requests("modeltrace")
+        frozen = [{**request.manifest(), "identity_hash": "a" * 64} for request in requests]
+        restored = executor.frozen_job_requests({"request_manifest": frozen}, requests)
+        self.assertEqual([request.manifest() for request in restored], frozen)
+        with self.assertRaisesRegex(ValueError, "legacy_manifest_incompatible"):
+            executor.frozen_job_requests({"request_manifest": frozen[:-1]}, requests)
+
     def test_synchronized_empty_invalid_and_dst(self):
         self.assertEqual(timetable.build_slots(self.plan({'modeltrace_times': [], 'nerfed_times': []}), date(2026, 10, 8)), [])
         for value in (['9:20'], ['09:21'], ['24:00'], ['09:20', '09:20'], '09:20', [True]):
@@ -231,6 +239,20 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["round_card_status"], "sent")
             self.assertEqual(row["modeltrace"]["label"], "糖果数不为 21（回答 29）")
             self.assertEqual(row["nerfed"]["label"], "策略判断错误")
+
+    def test_round_card_uses_persisted_cross_round_result(self):
+        from features.stability.app.round_cards import cards
+        base = {
+            'registry_channel_id': 7, 'model': 'gpt-6-astra', 'protocol': 'responses',
+            'budget_date': '2026-10-18', 'clock': '10:00', 'schedule_id': 7,
+            'snapshot': {'timezone': 'Asia/Shanghai', 'card_labels': {'7:gpt-6-astra:responses': 'Synthetic · 1x'}},
+            'status': 'completed', 'method': 'modeltrace',
+            'summary': {'question_result': {'valid': True, 'correct': False, 'count_correct': False, 'candy_total': 29},
+                        'cross_round': {'status': 'degraded'}},
+        }
+        card = json.dumps(cards([base]), ensure_ascii=False)
+        self.assertIn('跨轮疑似下降', card)
+        self.assertIn('Synthetic · 1x', card)
 
     async def test_round_card_reports_unstarted_question_after_partial_cancellation(self):
         from features.stability.app import round_cards
