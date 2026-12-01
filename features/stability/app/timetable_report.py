@@ -92,6 +92,8 @@ def table_rows(slots):
     previous_by_target = {}
     def historical_previous(example, method):
         """Load the latest completed occurrence for this schedule and fixed scorer."""
+        if not example.get("schedule_id") or not example.get("slot_key", "").startswith("sampling-v3:"):
+            return None
         with get_registry().connect() as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='integrity_sampling_occurrences'").fetchone():
                 return None
