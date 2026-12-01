@@ -19,6 +19,7 @@ from features.integrity.transport import run_probe, send_capacity
 from features.model_coverage.catalog import Catalog
 from features.model_coverage import api as model_api
 from features.stability.app.scheduler import probe_semaphore
+from features.token_usage import transport as token_transport
 from features.token_usage.domain import classify_pair
 from features.token_usage.service import TokenUsageService
 from shared.feishu_notify import send_text, validate_webhook
@@ -346,33 +347,66 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.change(self.candidate, status="online")
 
     async def test_report_deadline_stops_inflight_usage_without_extending_window(self):
+        await self._assert_report_deadline_for_usage({"candidate", "reference"})
+
+    async def test_report_deadline_does_not_send_reference_still_waiting_for_permit(self):
+        waiting_for_permit = asyncio.Event()
+        release_reference = asyncio.Event()
+        original_attempt = token_transport._attempt
+
+        async def delay_reference(client, endpoint, permit):
+            # Keep the reference on the pre-send side of the real permit.
+            if endpoint["api_key"] == "synthetic-reference":
+                waiting_for_permit.set()
+                await release_reference.wait()
+            return await original_attempt(client, endpoint, permit)
+
+        with patch.object(token_transport, "_attempt", new=delay_reference):
+            await self._assert_report_deadline_for_usage({"candidate"}, waiting_for_permit)
+
+    async def _assert_report_deadline_for_usage(self, expected_sides, waiting_for_permit=None):
         self.profiles = self.profiles[:1]
-        entered = asyncio.Event()
+        entered = {side: asyncio.Event() for side in ("candidate", "reference")}
+        unfinished_stream = asyncio.Event()
+
         async def block(request, body):
             if body.get("stream"):
-                entered.set()
-                await asyncio.Event().wait()
+                authorization = request.headers["authorization"]
+                side = {"Bearer synthetic-candidate": "candidate",
+                        "Bearer synthetic-reference": "reference"}[authorization]
+                entered[side].set()
+                await unfinished_stream.wait()
+
+        async def tick_and_drain():
+            await asyncio.wait_for(self.svc.tick(), 3)
+            await asyncio.wait_for(asyncio.gather(self.svc.notification, self.svc.worker), 3)
+
         self.upstream.block = block
         self.enable()
         self.now = stamp("2026-10-15T09:30:00")
-        await self.svc.tick()
-        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(self.svc.tick(), 3)
+        ready = [entered[side].wait() for side in sorted(expected_sides)]
+        if waiting_for_permit is not None:
+            ready.append(waiting_for_permit.wait())
+        await asyncio.wait_for(asyncio.gather(*ready), 3)
         batch = self.svc.store.batches()[0]
         self.now = batch["report_at"]
-        await self.svc.tick()
-        await self.svc.notification
-        await self.svc.worker
+        await tick_and_drain()
         count = len(self.upstream.calls)
         self.upstream.block = None
-        await self.svc.tick()
-        await self.svc.worker
-        await self.svc.notification
+        await tick_and_drain()
         self.assertEqual(len(self.upstream.calls), count)
-        self.assertEqual(count, 5)
+        self.assertEqual(count, 3 + len(expected_sides))
+        self.assertEqual({side for side, event in entered.items() if event.is_set()}, expected_sides)
         self.assertEqual(len(self.notifications), 1)
         gpt = next(r for r in self.svc.report(batch["id"])["channels"] if r["family"] == "GPT")
         self.assertEqual(gpt["usage"]["conclusion"], "unable_to_determine")
         self.assertEqual(gpt["performance"]["usage_candidate"]["unknown"], 1)
+        item = self.svc.store.items(batch["id"])[0]
+        job = self.tokens.store.get(item["usage_job_id"], administrative=True)
+        states = {attempt["step_id"]: attempt["state"] for attempt in job["attempts"]}
+        self.assertEqual(states["token:candidate:0"], "unknown")
+        self.assertEqual(states["token:reference:0"], "unknown" if "reference" in expected_sides else "not_sent")
 
     async def test_major_retains_first_evidence_and_missing_usage_is_undetermined(self):
         self.upstream.candidate_tokens = 4096
