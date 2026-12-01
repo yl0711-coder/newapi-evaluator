@@ -84,6 +84,10 @@ def _nonnegative_int(value: Any) -> int | None:
 
 
 def validate_prefix(previous_input: list[Any], current_input: list[Any], *, fixed_fingerprint: str, previous_fingerprint: str) -> tuple[bool, str | None]:
+    if not isinstance(previous_input, list) or not isinstance(current_input, list):
+        return False, "input_prefix_invalid"
+    if not isinstance(fixed_fingerprint, str) or not isinstance(previous_fingerprint, str):
+        return False, "fixed_configuration_invalid"
     if current_input[: len(previous_input)] != previous_input:
         return False, "input_prefix_mismatch"
     if fixed_fingerprint != previous_fingerprint:

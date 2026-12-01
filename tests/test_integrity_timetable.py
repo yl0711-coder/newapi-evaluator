@@ -38,9 +38,13 @@ class TimetableContractTests(unittest.TestCase):
 
     def test_legacy_job_reuses_frozen_request_identity(self):
         requests = executor.fixed_requests("modeltrace")
-        frozen = [{**request.manifest(), "identity_hash": "a" * 64} for request in requests]
+        frozen = [request.manifest() for request in requests]
         restored = executor.frozen_job_requests({"request_manifest": frozen}, requests)
         self.assertEqual([request.manifest() for request in restored], frozen)
+        changed = [dict(item) for item in frozen]
+        changed[0]["identity_hash"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "legacy_manifest_incompatible"):
+            executor.frozen_job_requests({"request_manifest": changed}, requests)
         with self.assertRaisesRegex(ValueError, "legacy_manifest_incompatible"):
             executor.frozen_job_requests({"request_manifest": frozen[:-1]}, requests)
 

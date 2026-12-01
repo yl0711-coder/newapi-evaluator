@@ -82,6 +82,13 @@ def frozen_job_requests(job, current_requests):
         raise ValueError("legacy_manifest_incompatible")
     if {request.request_id for request in current_requests} != set(frozen):
         raise ValueError("legacy_manifest_incompatible")
+    # The durable manifest stores the request identity hash, while the probe
+    # body remains out of persistence.  Only rehydrate when the current probe
+    # still hashes identically.  Replacing a changed body with an old hash
+    # would silently bypass the identity fence.
+    if any(request.manifest()["identity_hash"] != frozen[request.request_id]["identity_hash"]
+           for request in current_requests):
+        raise ValueError("legacy_manifest_incompatible")
     return [replace(request, input_tokens_reserved=frozen[request.request_id]["input_tokens_reserved"],
                     output_tokens_reserved=frozen[request.request_id]["output_tokens_reserved"],
                     identity_hash=frozen[request.request_id]["identity_hash"])
