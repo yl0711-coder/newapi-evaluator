@@ -120,7 +120,8 @@ def table_rows(slots):
             prior = previous.get(method) if previous else historical_previous(example, method)
             result["cross_round"] = cross_round_result(result, prior)
             raw = methods.get(method)
-            if raw is not None:
+            if (raw is not None and raw.get("schedule_id")
+                    and raw.get("slot_key", "").startswith("sampling-v3:")):
                 raw_summary = dict(raw["summary"])
                 raw_summary["cross_round"] = result["cross_round"]
                 with get_registry().connect() as persist_conn:
