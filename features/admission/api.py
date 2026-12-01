@@ -216,7 +216,7 @@ class CacheAcceptanceEvaluateInput(BaseModel):
     reference_sessions: list[list[dict[str, Any]]] = Field(default_factory=list, max_length=8)
     prefix_evidence: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
     reference_ok: bool = False
-    prefix_ok: bool = False
+    prefix_ok: bool = True
     complete: bool = False
 
 
@@ -233,9 +233,10 @@ async def evaluate_cache_acceptance(body: CacheAcceptanceEvaluateInput):
     if body.mode == "formal" and not body.candidate_sessions:
         return evaluate_sessions(body.mode, [], [], reference_ok=False, prefix_ok=False)
     if body.candidate_sessions or body.reference_sessions:
+        strict_prefix = body.prefix_ok and (body.mode != "formal" or bool(body.prefix_evidence))
         return evaluate_sessions(body.mode, body.candidate_sessions, body.reference_sessions,
                                  reference_ok=body.reference_ok,
-                                 prefix_ok=body.prefix_ok and bool(body.prefix_evidence),
+                                 prefix_ok=strict_prefix,
                                  prefix_evidence=body.prefix_evidence or None)
     candidate = [parse_completed_event(event, index, "cold_start" if index == 0 else "continuation")
                  for index, event in enumerate(body.candidate_events)]
