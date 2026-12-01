@@ -93,6 +93,8 @@ def table_rows(slots):
     def historical_previous(example, method):
         """Load the latest completed occurrence for this schedule and fixed scorer."""
         with get_registry().connect() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='integrity_sampling_occurrences'").fetchone():
+                return None
             row = conn.execute(
                 """SELECT * FROM integrity_sampling_occurrences
                    WHERE schedule_id=? AND registry_channel_id=? AND model=? AND protocol=?
