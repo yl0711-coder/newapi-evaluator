@@ -28,7 +28,10 @@ async function open(c = null) {
 $('add').addEventListener('click', () => open()); $('close').addEventListener('click', () => $('editor').close());
 $('editor').addEventListener('close', () => { $('key').value = ''; });
 $('search').addEventListener('input', render); $('status-filter').addEventListener('change', render);
-$('refresh').addEventListener('click', () => refresh().catch(e => $('message').textContent = e.message));
+$('refresh').addEventListener('click', () => {
+  refresh().catch(e => $('message').textContent = e.message);
+  if ($('source-inventory').open) loadSourceInventory();
+});
 $('channel-form').addEventListener('submit', async event => {
   event.preventDefault(); $('save').disabled = true; $('form-error').textContent = '';
   const id = $('id').value;
@@ -65,30 +68,51 @@ function renderInventory() {
       Workbench.node('p', c.base_url));
     for (const g of c.groups) {
       const line = Workbench.node('div', '', 'actions');
-      const existing = channels.find(channel => channel.base_url === c.base_url
+      const matches = channels.filter(channel => channel.base_url === c.base_url
         && Number(channel.multiplier) === Number(g.multiplier)
         && String(channel.scope || '').toLowerCase() === String(g.family || g.name).toLowerCase());
-      const button = Workbench.node('button', existing ? '配置并上线' : '新增测试连接', 'secondary');
-      button.addEventListener('click', () => {
-        open(existing || null);
+      const fill = existing => {
+        open(existing);
         $('name').value = c.name;
         $('url').value = c.base_url;
         $('scope').value = g.family || g.name;
         $('multiplier').value = g.multiplier ?? '';
         $('state').value = existing ? 'online' : 'recorded';
         $('form-error').textContent = existing ? '已找到现有 Eval 记录，保存后会标记为已上线并保留原 Key。' : '';
-      });
+      };
+      const button = Workbench.node('button', matches.length === 1 ? '配置并上线' : '新增测试连接', 'secondary');
+      button.addEventListener('click', () => fill(matches.length === 1 ? matches[0] : null));
       line.append(Workbench.node('span', `${g.family || '未标注家族'} · ${g.multiplier == null ? '倍率待核实' : g.multiplier + 'x'} · ${g.name}`), button);
+      if (matches.length > 1) {
+        const select = document.createElement('select');
+        select.setAttribute('aria-label', '选择同地址的现有 Eval 账号');
+        select.append(new Option('请选择已有账号', ''));
+        for (const match of matches) select.append(new Option(`#${match.id} ${match.name}`, String(match.id)));
+        const edit = Workbench.node('button', '配置所选账号', 'secondary');
+        edit.disabled = true;
+        select.addEventListener('change', () => { edit.disabled = !select.value; });
+        edit.addEventListener('click', () => {
+          const selected = matches.find(match => String(match.id) === select.value);
+          if (selected) fill(selected);
+        });
+        line.append(select, edit);
+      }
       item.append(line);
     }
     return item;
   }));
 }
-$('source-inventory').addEventListener('toggle', async () => {
-  if (!$('source-inventory').open || sourceInventory) return;
+let inventoryLoad = 0;
+async function loadSourceInventory() {
+  const request = ++inventoryLoad;
   try {
-    sourceInventory = await Workbench.api('/api/registry/source-inventory');
+    const result = await Workbench.api('/api/registry/source-inventory');
+    if (request !== inventoryLoad) return;
+    sourceInventory = result;
     renderInventory();
-  } catch (error) { $('inventory-status').textContent = error.message; }
+  } catch (error) { if (request === inventoryLoad) $('inventory-status').textContent = error.message; }
+}
+$('source-inventory').addEventListener('toggle', () => {
+  if ($('source-inventory').open) loadSourceInventory();
 });
 $('inventory-search').addEventListener('input', () => { if (sourceInventory) renderInventory(); });

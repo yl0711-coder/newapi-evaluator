@@ -117,7 +117,7 @@ def create_app(mode: str | None = None):
             state["daily_checks_executor"] = daily_service().status()
             from features.channel_monitor.service import get_service as channel_monitor_service
             state["channel_monitor_executor"] = channel_monitor_service().status()
-            if not storage.health() or not state["scheduler"]["running"]:
+            if not storage.health() or not state["scheduler"]["healthy"]:
                 state["status"] = "degraded"
         return state
 

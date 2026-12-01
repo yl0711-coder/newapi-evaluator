@@ -37,4 +37,71 @@ class CacheAcceptanceTests(unittest.TestCase):
   self.assertTrue(validate_session_prefixes(evidence, 1))
   evidence[0]["current_input"] = ["user"]
   self.assertFalse(validate_session_prefixes(evidence, 1))
+
+class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    def evidence(self, mode):
+        plan = build_plan(mode)
+        payload = {'mode': mode, 'prefix_evidence': [], 'reference_ok': True}
+        for side in ('candidate', 'reference'):
+            sessions = payload[side + '_sessions'] = []
+            for i in range(plan[side + '_sessions']):
+                turns, previous_id, previous = [], None, None
+                session = f'{side}-{i}'
+                for j in range(plan[side + '_turns']):
+                    identity = f'{session}-{j}'
+                    event = ev(10000, 9800 if j else 0)
+                    event['response']['id'] = identity
+                    event['session_id'] = session
+                    turns.append(event)
+                    inp = [session] + list(range(j))
+                    if j:
+                        payload['prefix_evidence'].append(dict(
+                            side=side, session_index=i, turn_index=j, response_id=identity,
+                            previous_response_id=previous_id, previous_input=previous, current_input=inp,
+                            fixed_fingerprint='synthetic-configuration', previous_fingerprint='synthetic-configuration'))
+                    previous, previous_id = inp, identity
+                sessions.append(turns)
+        return payload
+
+    async def evaluate(self, body):
+        import httpx
+        from features.admission.api import app
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
+            response = await client.post('/api/cache-acceptance/evaluate', json=body)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    async def test_all_modes_require_linked_evidence_without_breaking_reference_details(self):
+        for mode, valid in [('quick', 3), ('formal', 24), ('fixed_account', 3)]:
+            with self.subTest(mode=mode):
+                body = self.evidence(mode)
+                result = await self.evaluate(body)
+                self.assertEqual(result['label'], '高缓存档通过')
+                self.assertAlmostEqual(result['continuation_rate'], .98)
+                self.assertEqual(result['valid_continuations'], valid)
+                self.assertIsInstance(result['reference_samples'], list)
+                self.assertEqual(result['reference_sample_count'], build_plan(mode)['reference_requests'])
+                body['prefix_evidence'].pop(0)
+                self.assertEqual((await self.evaluate(body))['label'], '待复测')
+                flat = await self.evaluate(dict(mode=mode, candidate_events=[ev(), ev()], complete=True, reference_ok=True))
+                self.assertEqual(flat['label'], '待复测')
+
+    async def test_bad_control_and_disconnected_turn_are_not_passes(self):
+        body = self.evidence('formal')
+        for session in body['reference_sessions']:
+            for item in session:
+                item['response']['usage']['input_tokens_details']['cached_tokens'] = 0
+        self.assertEqual((await self.evaluate(body))['label'], '待复测')
+        body = self.evidence('formal')
+        body['prefix_evidence'][5]['previous_response_id'] = 'unrelated-response'
+        self.assertEqual((await self.evaluate(body))['label'], '待复测')
+
+    def test_conflicting_terminal_never_participates_in_usage(self):
+        event = ev(status='failed')
+        event.update(response_status='completed', cache_metrics={'input_tokens': 100, 'cache_hit_input_tokens': 99})
+        answer = parse_completed_event(event, 1, 'continuation')
+        self.assertFalse(answer.valid)
+        self.assertEqual(answer.error, 'conflicting_terminal')
+
+
 if __name__=='__main__':unittest.main()

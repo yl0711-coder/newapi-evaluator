@@ -1,8 +1,12 @@
 """Persisted cross-round grading shared by reports and Feishu cards."""
 
-def compare(current, previous):
-    if not previous or current.get("state") not in {"observed", "review"}:
+def compare(current, previous, *, require_identity=False):
+    usable = {"observed", "review"}
+    if not previous or current.get("state") not in usable or previous.get("state") not in usable:
         return {"status": "unavailable", "baseline_due": None}
+    if require_identity and any(not side.get(key) for side in (current, previous)
+                                for key in ("manifest_hash", "target_identity")):
+        return {"status": "unavailable", "baseline_due": None, "reason": "missing_baseline_identity"}
     if (current.get("manifest_hash") and previous.get("manifest_hash")
             and current["manifest_hash"] != previous["manifest_hash"]):
         return {"status": "unavailable", "baseline_due": previous.get("scheduled_at_utc"),
@@ -12,7 +16,7 @@ def compare(current, previous):
         return {"status": "unavailable", "baseline_due": previous.get("scheduled_at_utc"),
                 "reason": "target_changed"}
     old, new = previous.get("question_result") or {}, current.get("question_result") or {}
-    if not old.get("valid") or not new.get("valid"):
+    if not old.get("valid") or not new.get("valid") or old.get("probe_id") != new.get("probe_id"):
         return {"status": "unavailable", "baseline_due": previous.get("scheduled_at_utc")}
     candy = new.get("probe_id") == "candy-anchor"
     old_pass = old.get("correct") is True and (not candy or old.get("candy_total") == 21)

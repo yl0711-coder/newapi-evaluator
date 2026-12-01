@@ -360,15 +360,23 @@ class IntegrityStore:
         self.recover_expired_leases()
         with self.registry.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM integrity_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row is None:
-                raise KeyError("integrity job not found")
-            if row["deadline"] <= time.time():
-                raise ValueError("deadline_exceeded")
-            if row["status"] not in {"cancelled", "failed", "partially_completed"}:
-                raise ValueError("job_not_resumable")
-            conn.execute("UPDATE integrity_jobs SET status='queued',reason='explicit_resume',cancel_requested=0,owner=NULL,lease_until=NULL,updated_at=? WHERE job_id=?", (time.time(), job_id))
+            self.resume_in_transaction(conn, job_id, now=time.time())
         return self.public(job_id)
+
+    @staticmethod
+    def resume_in_transaction(conn, job_id, *, now, allow_already_queued=False):
+        """Resume with the caller's occurrence update in the same write transaction."""
+        row = conn.execute("SELECT deadline,status,cancel_requested FROM integrity_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            raise KeyError("integrity job not found")
+        if row["deadline"] <= now:
+            raise ValueError("deadline_exceeded")
+        if allow_already_queued and row["status"] == "queued" and not row["cancel_requested"]:
+            return
+        if row["status"] not in {"cancelled", "failed", "partially_completed"}:
+            raise ValueError("job_not_resumable")
+        conn.execute("""UPDATE integrity_jobs SET status='queued',reason='explicit_resume',
+            cancel_requested=0,owner=NULL,lease_until=NULL,updated_at=? WHERE job_id=?""", (now, job_id))
 
     def daily_budget(self, *, budget_scope="daily", budget_key="layered-default", budget_date=None, timezone="Asia/Shanghai"):
         budget_date = budget_date or datetime.now(ZoneInfo(timezone)).date().isoformat()

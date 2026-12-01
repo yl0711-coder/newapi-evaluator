@@ -81,6 +81,8 @@ python3 -m venv .venv
 
 旧 v1/v2 定时配置启动时升级到 v3，保留启用状态和冻结绑定；仅旧 v2 的 MT 与 Canary 两集合均空时保持空，其余升级全天半小时。旧未完成采样停止发送，许可未确认记 unknown，已提交结果重建，历史及导出保留。ins-v2 普通稳定性计划继续可用。演示是合成结论，零 API、零计划和零出站。
 
+十分钟计划保持固定 low 条件。当前 Messages 适配器不支持这一条件，不能创建这种定时目标；已有不兼容发生项保留记录并在发送前标明原因，不自动换档。受支持的旧 v3 请求按原题集、身份和截止时间继续；不能验证的发生项独立停发，不影响其他计划。
+
 `/integrity/` 新增主动 Canary：用户确认后执行健康1次加完整192题，零重试，36000秒总窗；支持取消、原窗恢复、历史与导出。完整无异常结果可显式锁定可信参照，再在下一轮同条件比较，不兼容参照在发送前拒绝。三项 API 首测、授权 HLwY/KBF 复核、账号白名单离线分析及 [Monitor HMAC v2](docs/integrity-monitor-api.md) 保留。启用定时计划自动运行；`EVAL_INTEGRITY_EXECUTOR` 仅控制主动消费者，默认off、显式live消费。费用与 token 预估只记账，不延窗或截停固定题集。
 
 普通 API 指纹未校准，不能认证实际模型权重。TraceOne/ModelTrace/HLwY不算独立多票。fpverify reference齐备后才是后续审计；Modivue旁路不安装/改客户端，不引入Meow。详见 [功能与边界](features/integrity/README.md)、[测试清单](docs/integrity-testing.md) 与 [来源许可](features/integrity/NOTICE.md)。

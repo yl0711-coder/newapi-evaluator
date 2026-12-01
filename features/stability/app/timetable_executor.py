@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -18,13 +19,29 @@ from features.integrity.strategies import get_strategy
 from features.integrity.scoring import project_observation
 from features.integrity.transport import send_probe, send_probe_with_capacity
 from . import timetable, storage, integrity, layered
-from .timetable_contract import manifest_id
+from .timetable_contract import manifest_id, MAX_CONCURRENT_GROUPS
+
+logger = logging.getLogger(__name__)
+
+# Frozen v2.0.7/v2.0.8 strategies. Matching a release digest is necessary
+# but not sufficient: the durable request manifest is checked separately.
+_FROZEN = {
+    ("modeltrace", "modeltrace", "e41bcee33957746b85ec96aaf718467925bd8a70b683ad3fe4b92554042b8acb"):
+        ("fc11d2c1a48fad6da145e388b0a06547f24b92af758bdd4abffe7df0aa37f7b0", "367d263805ad91a98883c88d25b3b979184948eb973baf670997dd772acf8156", "deadb2419f8672cfcbcb161460220432f9eb6d1f8d9709fc55e00af1340e1796"),
+    ("nerfed", "nerfed-api", "c993268c482c365d7b0ffd895c2797c8ec731e74761cc0c4753c6f50aa503628"):
+        ("04067841868fb17028fed644540605f5c61b870010f9151d96c6203626df3bf5", "367d263805ad91a98883c88d25b3b979184948eb973baf670997dd772acf8156", "deadb2419f8672cfcbcb161460220432f9eb6d1f8d9709fc55e00af1340e1796"),
+    ("modeltrace", "ability-static", "1df5497d87246534bdd80196ea42953b7eefb8218aeef9382ee8341d11b41c2c"):
+        ("94914f8a7db9f7a0e4c6b40ab0b8086ba20fa3cefa203cf7d3e235357b9a0086", "f1eaf62c539c500823b6d1eaf0cbb247d0de4c10f36c24cb126963930b481bd6", "8590ed8422284c27312ccde924537f2b2d99d3e8050c825ed7b688f01a64bb20"),
+    ("nerfed", "ability-structured", "30e84e1edd7c0a95c38153f7ece5121f99ffc8115d3939378923b5d51f871c90"):
+        ("fd6a038bd7f5dca72431d8cc32583a83b9c3fb97fb932d62ed7b7648044313ca", "5d9dc308b195a3a27b29143c1b37508bd9c9cc7a27dbffb6cff0be829b82af6e", "8590ed8422284c27312ccde924537f2b2d99d3e8050c825ed7b688f01a64bb20"),
+}
 
 _task = None
 _reconciled = {}
-TIMETABLE_MAX_CONCURRENT_PROBES = 8
+TIMETABLE_MAX_CONCURRENT_PROBES = MAX_CONCURRENT_GROUPS
 _timetable_semaphore = None
 _timetable_loop = None
+_dispatch_wakeup = None
 
 
 def timetable_semaphore():
@@ -69,6 +86,12 @@ def fixed_requests(method):
     return retries.requests(strategy(method), timetable.DEFAULTS)
 
 
+def requests_for_slot(slot, manifest):
+    if manifest is strategy(slot["method"]):
+        return fixed_requests(slot["method"])
+    return retries.requests(manifest, timetable.DEFAULTS)
+
+
 def frozen_job_requests(job, current_requests):
     """Rehydrate a queued legacy job's immutable request identities.
 
@@ -95,6 +118,36 @@ def frozen_job_requests(job, current_requests):
             for request in current_requests]
 
 
+def job_strategy(slot, job):
+    current = strategy(slot["method"])
+    frozen = job["strategy"]
+    if (frozen["strategy_id"], frozen["manifest_hash"]) == (current.strategy_id, current.manifest_hash):
+        return current, False
+    known = _FROZEN.get((slot["method"], frozen["strategy_id"], frozen["manifest_hash"]))
+    if known is None:
+        raise ValueError("frozen_strategy_unavailable")
+    # The asset bundle is still registered and verified. Never retag a
+    # request to pass the persisted per-request identity check.
+    registered = get_strategy(frozen["strategy_id"])
+    if (registered.asset_hash, registered.sampling_hash) != known[:2]:
+        raise ValueError("frozen_strategy_unavailable")
+    return replace(registered, manifest_hash=frozen["manifest_hash"], scorer_hash=known[2]), True
+
+
+def park_incompatible(slot, job, reason):
+    with get_registry().connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if job:
+            row = conn.execute("SELECT status FROM integrity_jobs WHERE job_id=?", (job["job_id"],)).fetchone()
+            if row is not None and row["status"] == "running":
+                return
+            conn.execute("""UPDATE integrity_jobs SET status='rejected',reason=?,updated_at=?
+                            WHERE job_id=? AND status='queued'""", (reason, time.time(), job["job_id"]))
+        conn.execute("""UPDATE integrity_sampling_occurrences SET status='failed',reason=?,updated_at=?
+                        WHERE slot_key=? AND status IN ('pending','running')""", (reason, time.time(), slot["slot_key"]))
+    refresh_run(slot["run_id"])
+
+
 def store():
     return IntegrityStore(get_registry())
 
@@ -116,14 +169,26 @@ def ensure_days(now):
 
 
 def publish(slot, job):
-    manifest = strategy(slot["method"])
+    manifest, legacy = job_strategy(slot, job)
     config = slot["snapshot"]["layered_config"]
     baseline_id = config.get("baseline_ids", {}).get(str(slot["registry_channel_id"]), config.get("baseline_id") if len(config["registry_channel_ids"]) == 1 else None)
     with get_registry().connect() as conn:
         attempts = [dict(r) for r in conn.execute("SELECT * FROM integrity_attempts WHERE job_id=?", (job["job_id"],))]
     logical = retries.summarize(attempts, len(manifest.probes))
     outputs = logical.pop("outputs")
-    summary = integrity.slot_summary(slot, {**job, "results": outputs}, manifest, config, job["target_snapshot"])
+    if legacy:
+        # Preserve the old projected grades. The known releases share the same
+        # aggregate scoring of already projected observations. Normalize only
+        # a checked in-memory copy to call that aggregate; never edit the ledger.
+        if any(r.get("manifest_hash") != manifest.manifest_hash for r in outputs):
+            raise ValueError("observation manifest drift")
+        registered = get_strategy(manifest.strategy_id)
+        compatible = [{**r, "manifest_hash": registered.manifest_hash} for r in outputs]
+        summary = integrity.slot_summary(slot, {**job, "results": compatible}, registered, config, job["target_snapshot"])
+        summary["score"].update(manifest_hash=manifest.manifest_hash, scorer_hash=manifest.scorer_hash)
+        summary["legacy_projection"] = True
+    else:
+        summary = integrity.slot_summary(slot, {**job, "results": outputs}, manifest, config, job["target_snapshot"])
     summary.update(logical)
     if outputs and outputs[0].get("probe_id") in {"candy-anchor", "algorithm-strategy"}:
         summary["question_result"] = {k: outputs[0][k] for k in (
@@ -138,15 +203,18 @@ def publish(slot, job):
     final = job["status"]
     if final == "completed" and (summary["unknown"] or summary["not_run"]):
         final = "partially_completed"
+    from .timetable_report import occurrence_comparison
+    summary["cross_round"] = occurrence_comparison({**slot, "status": final, "reason": job["reason"], "summary": summary})
+    summary["comparison_version"] = 1
     timetable.update_slot(slot["slot_key"], final, reason=job["reason"], summary=summary, job_id=job["job_id"])
     refresh_run(slot["run_id"])
 
 
-def publish_progress(slot, job_id):
+def publish_progress(slot, job_id, manifest=None):
     """Read bounded numeric projections for this job, without rescoring its answers."""
     with get_registry().connect() as conn:
         attempts = [dict(r) for r in conn.execute("SELECT * FROM integrity_attempts WHERE job_id=?", (job_id,))]
-    summary = retries.summarize(attempts, len(strategy(slot["method"]).probes))
+    summary = retries.summarize(attempts, len((manifest or strategy(slot["method"])).probes))
     summary.pop("outputs")
     summary.update(score={"status": "incomplete"},
                    sampling_started_at=min((a["created_at"] for a in attempts), default=None),
@@ -161,7 +229,7 @@ def refresh_run(run_id):
     planned = str(len(strategy("modeltrace").probes))
     sums = ",".join(f"COALESCE(SUM(COALESCE(json_extract(summary_json,'$.{k}'),{planned if k in {'planned', 'not_run'} else 0})),0)" for k in keys)
     with get_registry().connect() as conn:
-        counts = conn.execute("SELECT COUNT(*),SUM(status NOT IN ('completed','partially_completed','cancelled','expired','rejected','failed','skipped')),SUM(status!='completed')," + sums + " FROM integrity_sampling_occurrences WHERE run_id=?", (run_id,)).fetchone()
+        counts = conn.execute("SELECT COUNT(*),SUM(status NOT IN ('completed','partially_completed','cancelled','expired','rejected','failed','skipped')),SUM(status!='completed')," + sums + " FROM integrity_sampling_occurrences WHERE run_id=? AND reason!='duplicate_occurrence'", (run_id,)).fetchone()
         day = conn.execute("SELECT * FROM integrity_sampling_days WHERE run_id=?", (run_id,)).fetchone()
     total, active, not_completed = counts[:3]
     counters = dict(zip(keys, counts[3:]))
@@ -233,6 +301,12 @@ def settle_pending(now):
     """Bounded recovery/expiry reads never parse complete historical job results."""
     registry = get_registry()
     with registry.connect() as conn:
+        # Repair the state split left by v2.0.9. Claim still checks the
+        # original deadline, target, immutable requests and prior attempts.
+        conn.execute("""UPDATE integrity_sampling_occurrences SET status='pending',reason=''
+                        WHERE status='failed' AND reason='legacy_manifest_incompatible'
+                          AND deadline>? AND job_id IN (SELECT job_id FROM integrity_jobs
+                          WHERE status='queued' AND cancel_requested=0)""", (now,))
         rows = [timetable.decode(r) for r in conn.execute("""SELECT o.* FROM integrity_sampling_occurrences o
           LEFT JOIN integrity_jobs j ON j.job_id=o.job_id
           WHERE o.status IN ('pending','running') AND
@@ -242,7 +316,11 @@ def settle_pending(now):
     for slot in rows:
         job = ledger.job(slot["job_id"]) if slot["job_id"] else ledger.job_by_key(slot["slot_key"])
         if job and job["status"] in timetable.TERMINAL:
-            publish(slot, job)
+            try:
+                publish(slot, job)
+            except (ValueError, RegistryError, KeyError):
+                logger.warning("timetable result quarantined: invalid frozen publication")
+                park_incompatible(slot, job, "frozen_result_unavailable")
         elif slot["status"] != "running":
             timetable.update_slot(slot["slot_key"], "expired", reason="window_expired")
             refresh_run(slot["run_id"])
@@ -257,10 +335,16 @@ async def execute_probe(slot, *, sender=None):
     ledger = store()
     manifest = strategy(slot["method"])
     config = slot["snapshot"]["layered_config"]
-    requests = fixed_requests(slot["method"])
+    requests = requests_for_slot(slot, manifest)
     job = ledger.job(slot["job_id"]) if slot["job_id"] else ledger.job_by_key(slot["slot_key"])
     if job and job["status"] in timetable.TERMINAL:
-        publish(slot, job)
+        try:
+            publish(slot, job)
+        except (ValueError, RegistryError, KeyError):
+            park_incompatible(slot, job, "frozen_result_unavailable")
+        return
+    if slot["protocol"] == "anthropic":
+        park_incompatible(slot, job, "fixed_reasoning_unsupported_by_messages")
         return
     target = integrity.resolve_target(slot, slot["snapshot"])
     if target is None:
@@ -269,7 +353,11 @@ async def execute_probe(slot, *, sender=None):
         return
     try:
         if job is not None:
+            manifest, legacy = job_strategy(slot, job)
+            requests = requests_for_slot(slot, manifest)
             requests = frozen_job_requests(job, requests)
+        else:
+            legacy = False
         if job is None:
             with get_registry().connect() as conn:
                 day = conn.execute("SELECT limits_json,budget_timezone FROM integrity_sampling_days WHERE run_id=?", (slot["run_id"],)).fetchone()
@@ -285,7 +373,10 @@ async def execute_probe(slot, *, sender=None):
             return
         timetable.update_slot(slot["slot_key"], "running", job_id=job["job_id"])
         def project(request, raw, started, finished):
-            return {**project_observation(manifest, request.probe["id"], raw),
+            observation = project_observation(manifest, request.probe["id"], raw)
+            if legacy and manifest.strategy_id == "ability-structured" and observation.get("valid"):
+                observation["correct"] = bool(observation.get("strategy_correct") and observation.get("reason_correct"))
+            return {**observation,
                     "input_tokens_reported": raw.get("input_tokens_reported"), "output_tokens_reported": raw.get("output_tokens_reported"),
                     "reasoning_tokens_reported": raw.get("reasoning_tokens_reported"), "duration_ms": raw.get("latency_ms"),
                     "status": raw.get("status", "unknown"),
@@ -294,7 +385,7 @@ async def execute_probe(slot, *, sender=None):
             requests, lambda: integrity.resolve_target(slot, slot["snapshot"]), sender or send_probe, project, yield_after=1,
             skip_request=retries.skip_reason, record_connect_failure=True)
         if state == "yielded":
-            publish_progress(slot, job["job_id"])
+            publish_progress(slot, job["job_id"], manifest)
         elif state != "lost":
             publish(slot, ledger.job(job["job_id"]))
     except asyncio.CancelledError:
@@ -302,14 +393,14 @@ async def execute_probe(slot, *, sender=None):
             publish(slot, ledger.job(job["job_id"]))
         raise
     except (ValueError, RegistryError, KeyError) as exc:
-        reason = str(exc) if str(exc) == "legacy_manifest_incompatible" else type(exc).__name__
-        timetable.update_slot(slot["slot_key"], "failed", reason=reason)
-        refresh_run(slot["run_id"])
+        reason = "frozen_strategy_unavailable" if str(exc) in {"legacy_manifest_incompatible", "frozen_strategy_unavailable"} else type(exc).__name__
+        park_incompatible(slot, job, reason)
 
 
-async def dispatch():
+async def dispatch(wakeup=None):
     # Keep independent multiplier-group workers flowing without a batch barrier.
     active = {}
+    wakeup = wakeup or asyncio.Event()
     try:
         while True:
             now = time.time()
@@ -324,8 +415,16 @@ async def dispatch():
                     active[task] = slot["registry_channel_id"]
             if not active:
                 return
-            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            wakeup.clear()
+            wake = asyncio.create_task(wakeup.wait())
+            try:
+                done, _ = await asyncio.wait((*active, wake), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                wake.cancel()
+                await asyncio.gather(wake, return_exceptions=True)
             for task in done:
+                if task is wake:
+                    continue
                 active.pop(task, None)
                 await task
             await asyncio.sleep(0)
@@ -338,24 +437,28 @@ async def dispatch():
 
 
 async def tick(now=None):
-    global _task
+    global _task, _dispatch_wakeup
     timetable.init_tables()
     now = time.time() if now is None else now
     store().recover_expired_leases()
     ensure_days(now)
     settle_pending(now)
     if _task is None or _task.done():
-        _task = asyncio.create_task(dispatch(), name="integrity-timetable-dispatch")
+        _dispatch_wakeup = asyncio.Event()
+        _task = asyncio.create_task(dispatch(_dispatch_wakeup), name="integrity-timetable-dispatch")
+    else:
+        _dispatch_wakeup.set()
     from . import round_cards
     round_cards.tick(now)
 
 
 async def stop():
-    global _task, _timetable_semaphore, _timetable_loop
+    global _task, _timetable_semaphore, _timetable_loop, _dispatch_wakeup
     if _task and not _task.done():
         _task.cancel()
         await asyncio.gather(_task, return_exceptions=True)
     _task = None
+    _dispatch_wakeup = None
     from . import round_cards
     await round_cards.stop()
     _reconciled.clear()
@@ -374,22 +477,28 @@ def cancel_run(run_id):
 
 def resume_run(run_id):
     now = time.time()
-    rows = timetable.slots(run_id)
-    active = [r for r in rows if r["deadline"] > now and r["status"] in {"cancelled", "failed", "partially_completed"}]
-    if not active:
-        raise ValueError("原时间窗已结束，不能延长或重发")
-    schedule = storage.get_schedule(active[0]["schedule_id"])
-    if not schedule or not schedule["enabled"]:
-        raise ValueError("计划已暂停或删除")
-    with get_registry().connect() as conn:
-        control = conn.execute("SELECT * FROM integrity_sampling_controls WHERE schedule_id=?", (schedule["id"],)).fetchone()
     ledger = store()
-    for slot in active:
-        if not timetable.selected(control, slot):
-            continue
-        if slot["job_id"]:
-            ledger.resume(slot["job_id"])
-        timetable.update_slot(slot["slot_key"], "pending", reason="explicit_resume")
+    ledger.recover_expired_leases()
     with get_registry().connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("""SELECT * FROM integrity_sampling_occurrences
+            WHERE run_id=? AND deadline>? AND status IN ('cancelled','failed','partially_completed')
+              AND reason NOT IN ('duplicate_occurrence','frozen_strategy_unavailable','frozen_result_unavailable',
+                                 'fixed_reasoning_unsupported_by_messages')""", (run_id, now)).fetchall()
+        if not rows:
+            raise ValueError("没有可恢复的任务；不能延长原时间窗或重发不可兼容任务")
+        schedule = storage.get_schedule(rows[0]["schedule_id"])
+        if not schedule or not schedule["enabled"]:
+            raise ValueError("计划已暂停或删除")
+        control = conn.execute("SELECT * FROM integrity_sampling_controls WHERE schedule_id=?", (schedule["id"],)).fetchone()
+        eligible = [row for row in rows if control and timetable.selected(control, row)]
+        if not eligible:
+            raise ValueError("当前计划没有可恢复的任务")
+        for slot in eligible:
+            if slot["job_id"]:
+                ledger.resume_in_transaction(conn, slot["job_id"], now=now,
+                    allow_already_queued=slot["reason"] == "legacy_manifest_incompatible")
+            conn.execute("""UPDATE integrity_sampling_occurrences SET status='pending',
+                         reason='explicit_resume',updated_at=? WHERE slot_key=?""", (now, slot["slot_key"]))
         conn.execute("UPDATE integrity_sampling_days SET cancelled=0 WHERE run_id=?", (run_id,))
     refresh_run(run_id)

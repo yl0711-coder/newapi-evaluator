@@ -11,7 +11,7 @@ async function loadCacheAcceptance() {
         Object.assign(document.createElement('p'), {textContent:`候选 ${plan.candidate_requests} 笔 · 参照 ${plan.reference_requests} 笔 · 续接间隔 ${plan.interval_seconds} 秒`}));
       return card;
     }));
-    $('cache-acceptance-status').textContent = '原生 Responses · stream=true · store=false · 默认 Mock';
+    $('cache-acceptance-status').textContent = '原生 Responses · stream=true · store=false · 仅评估已采集证据，不会发起请求';
   } catch (_) { $('cache-acceptance-status').textContent = '验收配置暂不可用'; }
 }
 loadCacheAcceptance();

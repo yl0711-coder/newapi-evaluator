@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 VERSION = "layered-integrity-v3"
 LEGACY_VERSIONS = ("layered-integrity-v1", "layered-integrity-v2")
 METHODS = ("modeltrace", "nerfed")
+MAX_CONCURRENT_GROUPS = 8
 GRID = [f"{hour:02d}:{minute:02d}" for hour in range(24) for minute in range(0, 60, 10)]
 DEFAULT_TIMES = GRID[::3]
 DEFAULTS = {"modeltrace_times": DEFAULT_TIMES, "nerfed_times": DEFAULT_TIMES, "reasoning_effort": "low"}
@@ -83,11 +84,11 @@ def build_slots(schedule, day):
             continue
         methods = list(METHODS)
         normalized_targets = sorted(set(targets))
-        legacy_keys = all(model == "gpt-6-astra" and protocol == "responses" for _, model, protocol in normalized_targets)
         for channel_id, model, protocol in normalized_targets:
             for method in methods:
                 key = (f"sampling-v3:{schedule['id']}:{int(due)}:{channel_id}:{method}"
-                       if legacy_keys else f"sampling-v3:{schedule['id']}:{int(due)}:{channel_id}:{model}:{protocol}:{method}")
+                       if model == "gpt-6-astra" and protocol == "responses"
+                       else f"sampling-v3:{schedule['id']}:{int(due)}:{channel_id}:{model}:{protocol}:{method}")
                 window = WINDOWS[method]
                 rows.append({"slot_key": key, "slot": f"{clock}-{method}", "schedule_id": schedule["id"],
                              "budget_date": str(day), "clock": clock, "due": due, "deadline": due + window,

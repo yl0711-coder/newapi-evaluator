@@ -114,6 +114,8 @@ class ScheduleInput(BaseModel):
                 expected_protocol = required_protocol(target.model)
                 if expected_protocol and target.protocol != expected_protocol:
                     raise ValueError(f"模型 {target.model} 必须使用 {expected_protocol} 协议")
+                if target.protocol == "anthropic":
+                    raise ValueError("十分钟计划固定 low 推理档；当前 Messages 适配器不支持该参数，不能创建此目标")
             self.layered_config["registry_channel_ids"] = sorted(ids)
             self.layered_config["group_ids"] = sorted(ids)
         return self
@@ -176,7 +178,7 @@ async def health() -> JSONResponse:
     scheduler_status = scheduler.status()
     scheduled_status = integrity.executor_status()
     database_ok = storage.health()
-    state = "ok" if database_ok and scheduler_status["running"] else "degraded"
+    state = "ok" if database_ok and scheduler_status["healthy"] else "degraded"
     return JSONResponse({"status": state, "database": database_ok, "scheduler": scheduler_status,
                          "scheduled_integrity_executor": scheduled_status,
                          "layered_executor": scheduled_status})

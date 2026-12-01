@@ -45,6 +45,8 @@ def question_issue(method, status, result):
             return SECTIONS[1]
         if not result.get("reason_correct"):
             return SECTIONS[3]
+        if result.get("unique_correct") is False:
+            return SECTIONS[4]
     return None
 
 
@@ -61,8 +63,12 @@ def cards(slots):
         candy = slot["method"] == "modeltrace"
         topic = "糖果题" if candy else "算法策略题"
         issue = question_issue(slot["method"], slot["status"], result)
-        if summary.get("cross_round", {}).get("status") == "degraded":
-            baseline = summary["cross_round"].get("baseline_due")
+        comparison = summary.get("cross_round") if summary.get("comparison_version") == 1 else None
+        if comparison is None and slot.get("slot_key"):
+            from .timetable_report import occurrence_comparison
+            comparison = occurrence_comparison(slot)
+        if (comparison or {}).get("status") == "degraded":
+            baseline = comparison.get("baseline_due")
             cross_loss.append(identity + (f"（基线 {baseline}）" if baseline is not None else "（基线未知）"))
         if issue is not None:
             if issue == SECTIONS[0]:
@@ -71,7 +77,7 @@ def cards(slots):
             elif issue in SECTIONS[5:]:
                 identity += f"（{topic}）"
             sections[issue].append(identity)
-        if result.get("unique_correct") is False:
+        if result.get("unique_correct") is False and issue != SECTIONS[4]:
             sections["唯一性判断错误"].append(identity)
     targets = {(s["registry_channel_id"],s["model"],s["protocol"]) for s in slots}
     summary = f"{first['budget_date']} {first['clock']} {first['snapshot']['timezone']} · 计划 #{first['schedule_id']} · {len(targets)} 个目标"
@@ -83,7 +89,7 @@ def cards(slots):
                           "title":{"tag":"plain_text","content":"Eval 定时测试轮报"}},
                 "elements":[{"tag":"div","text":{"tag":"lark_md","content":summary+"\n"+overview}}]}
     pages = [page()]
-    for title, entries in sections.items():
+    for title, entries in [*sections.items(), ("跨轮疑似下降", cross_loss)]:
         for start in range(0,len(entries),8):
             block = {"tag":"div","text":{"tag":"plain_text","content":title+"\n"+"\n".join(entries[start:start+8])}}
             pages[-1]["elements"].append(block)
@@ -91,8 +97,6 @@ def cards(slots):
                 pages[-1]["elements"].pop()
                 pages.append(page())
                 pages[-1]["elements"].append(block)
-    if cross_loss:
-        pages[-1]["elements"].append({"tag":"div","text":{"tag":"plain_text","content":"跨轮疑似下降\n"+"\n".join(cross_loss)}})
     if len(pages)>1:
         for i,card in enumerate(pages,1):
             card["header"]["title"]["content"] += f"（{i}/{len(pages)}）"
@@ -105,14 +109,15 @@ async def deliver(now=None):
     with registry.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("""SELECT r.* FROM integrity_round_cards r
-          WHERE state='pending' AND due<=? AND NOT EXISTS (
+          JOIN integrity_sampling_days d ON d.run_id=r.run_id AND d.archived=0
+          WHERE r.state='pending' AND r.due<=? AND NOT EXISTS (
           SELECT 1 FROM integrity_sampling_occurrences o WHERE o.run_id=r.run_id AND o.due=r.due
-          AND o.status IN ('pending','running')) ORDER BY due LIMIT 1""",(now,)).fetchone()
+          AND o.status IN ('pending','running')) ORDER BY r.due LIMIT 1""",(now,)).fetchone()
         if not row:
             return
         key = (row["run_id"],row["due"])
-        slots = [timetable.decode(s) for s in conn.execute("""SELECT * FROM integrity_sampling_occurrences
-            WHERE run_id=? AND due=? ORDER BY registry_channel_id,model,protocol,method""",key)]
+        slots = list(timetable.canonical_slots(timetable.decode(s) for s in conn.execute("""SELECT * FROM integrity_sampling_occurrences
+            WHERE run_id=? AND due=? ORDER BY registry_channel_id,model,protocol,method""",key)))
         slots = [s for s in slots if "card_labels" in s["snapshot"]]
         def target_key(slot):
             return slot["registry_channel_id"], slot["model"], slot["protocol"]

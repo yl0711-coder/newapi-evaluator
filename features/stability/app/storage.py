@@ -701,6 +701,7 @@ def prune_run_history(now: float, retention_days: int) -> int:
         from . import timetable
         registry = get_registry()
         timetable.init_tables(registry)
+        round_notifications_enabled = bool(get_setting("feishu_webhook"))
         # Keep the save/dispatch lock order (Registry, then stability). Archive
         # commits first, so a crash before the report deletion cannot expose a
         # table row whose detail/export has disappeared. Repeating is safe.
@@ -708,11 +709,21 @@ def prune_run_history(now: float, retention_days: int) -> int:
             guard.execute("BEGIN IMMEDIATE")
             cur.execute("BEGIN IMMEDIATE")
             rows = cur.execute("SELECT id,source FROM runs WHERE source IN ('timetable-v2','timetable-v3') AND " + settled, (cutoff,)).fetchall()
+            archived = []
             for run_id, source in rows:
+                if source == "timetable-v3":
+                    if guard.execute("""SELECT 1 FROM integrity_round_cards WHERE run_id=?
+                                         AND (state='sending' OR (state='pending' AND ?)) LIMIT 1""",
+                                     (run_id, int(round_notifications_enabled))).fetchone():
+                        continue
+                    guard.execute("UPDATE integrity_round_cards SET state='disabled' WHERE run_id=? AND state='pending'", (run_id,))
                 table = "integrity_sampling_days" if source == "timetable-v3" else "integrity_timetable_days"
                 guard.execute("UPDATE " + table + " SET archived=1,cancelled=1 WHERE run_id=?", (run_id,))
+                archived.append(run_id)
             guard.commit()
-            removed += cur.execute("DELETE FROM runs WHERE source IN ('timetable-v2','timetable-v3') AND " + settled, (cutoff,)).rowcount
+            for start in range(0, len(archived), 500):
+                ids = archived[start:start + 500]
+                removed += cur.execute("DELETE FROM runs WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids).rowcount
     with cursor() as cur:
         removed += cur.execute(
             "DELETE FROM runs WHERE status IN ('completed','failed') "

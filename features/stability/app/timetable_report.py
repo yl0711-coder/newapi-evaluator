@@ -7,7 +7,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from shared.registry import get_registry
-from . import timetable, storage
+from . import timetable
 from .round_cards import question_issue
 from .timetable_contract import manifest_id
 from features.integrity.conclusions import conclusion
@@ -36,8 +36,8 @@ def method_result(slot):
               "sampling_finished_at": summary.get("sampling_finished_at"), "scheduled_at_utc": slot.get("due"), "fees": summary.get("fees", {})}
     result["manifest_hash"] = score.get("manifest_hash") or summary.get("manifest_hash")
     target_snapshot = slot.get("target_snapshot") or {}
-    result["target_identity"] = tuple(target_snapshot.get(key) for key in (
-        "connection_fingerprint", "mapping_revision", "model", "protocol"))
+    parts = tuple(target_snapshot.get(key) for key in ("connection_fingerprint", "mapping_revision", "model", "protocol"))
+    result["target_identity"] = parts if all(parts) else None
     if slot["status"] in {"pending", "running"} and time.time() < slot.get("deadline", 0):
         if result["attempted"]:
             return {**result, "label": f"采样中 · 已尝试 {result['attempted']}/{planned}", "state": "sampling"}
@@ -79,9 +79,28 @@ def method_result(slot):
 from .cross_round import compare as cross_round_result
 
 
+def occurrence_comparison(slot, result=None):
+    """Shared read-only fallback for history that predates persisted comparisons."""
+    if not slot.get("schedule_id") or not slot.get("slot_key", "").startswith("sampling-v3:"):
+        return {"status": "unavailable", "baseline_due": None}
+    with get_registry().connect() as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='integrity_sampling_occurrences'").fetchone():
+            return {"status": "unavailable", "baseline_due": None}
+        row = conn.execute(
+            """SELECT o.* FROM integrity_sampling_occurrences o
+               JOIN integrity_sampling_days d ON d.run_id=o.run_id AND d.archived=0
+               WHERE o.schedule_id=? AND o.registry_channel_id=? AND o.model=? AND o.protocol=?
+                 AND o.method=? AND o.due<? AND o.status='completed'
+               ORDER BY o.due DESC LIMIT 1""",
+            (slot["schedule_id"], slot["registry_channel_id"], slot["model"], slot["protocol"],
+             slot["method"], slot["due"])).fetchone()
+    return cross_round_result(result or method_result(slot), method_result(timetable.decode(row)) if row else None,
+                              require_identity=True)
+
+
 def table_rows(slots):
     grouped = {}
-    for slot in slots:
+    for slot in timetable.canonical_slots(slots):
         if slot["method"] not in {"canary", "modeltrace", "nerfed"}:
             continue
         key = (slot["run_id"], slot["due"], slot["registry_channel_id"], slot.get("model", ""), slot.get("protocol", ""))
@@ -90,23 +109,6 @@ def table_rows(slots):
     labels = {"degraded": "疑似能力下降", "review": "需复核", "reference_missing": "参照不足", "incomplete": "未完成 / 未测", "observed": "正常观测", "waiting": "待采样", "sampling": "采样中"}
     ordered_groups = sorted(grouped.items(), key=lambda item: item[0][1])
     previous_by_target = {}
-    def historical_previous(example, method):
-        """Load the latest completed occurrence for this schedule and fixed scorer."""
-        if not example.get("schedule_id") or not example.get("slot_key", "").startswith("sampling-v3:"):
-            return None
-        with get_registry().connect() as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='integrity_sampling_occurrences'").fetchone():
-                return None
-            row = conn.execute(
-                """SELECT * FROM integrity_sampling_occurrences
-                   WHERE schedule_id=? AND registry_channel_id=? AND model=? AND protocol=?
-                     AND method=? AND due<? AND status IN ('completed','partially_completed')
-                   ORDER BY due DESC LIMIT 1""",
-                (example.get("schedule_id", 0), example["registry_channel_id"], example.get("model", ""),
-                 example.get("protocol", ""), method, example["due"])).fetchone()
-        if row is None:
-            return None
-        return method_result(timetable.decode(row))
     for (_, due, channel_id, model, protocol), methods in ordered_groups:
         example = next(iter(methods.values()))
         snapshot = example["snapshot"]
@@ -117,15 +119,13 @@ def table_rows(slots):
         target = (example.get("schedule_id", 0), channel_id, model, protocol)
         previous = previous_by_target.get(target)
         for method, result in results.items():
-            prior = previous.get(method) if previous else historical_previous(example, method)
-            result["cross_round"] = cross_round_result(result, prior)
             raw = methods.get(method)
-            if (raw is not None and raw.get("schedule_id")
-                    and raw.get("slot_key", "").startswith("sampling-v3:")):
-                raw_summary = dict(raw["summary"])
-                raw_summary["cross_round"] = result["cross_round"]
-                with get_registry().connect() as persist_conn:
-                    persist_conn.execute("UPDATE integrity_sampling_occurrences SET summary_json=? WHERE slot_key=?", (storage.dumps(raw_summary), raw["slot_key"]))
+            if raw is not None and raw.get("schedule_id") and raw.get("slot_key", "").startswith("sampling-v3:"):
+                saved = raw["summary"].get("cross_round")
+                result["cross_round"] = (saved if raw["summary"].get("comparison_version") == 1 and saved
+                                         else occurrence_comparison(raw, result))
+            else:
+                result["cross_round"] = cross_round_result(result, previous.get(method) if previous else None)
         previous_by_target[target] = results
         displays = []
         for method, slot in methods.items():

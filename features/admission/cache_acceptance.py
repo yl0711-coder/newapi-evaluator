@@ -40,6 +40,11 @@ def parse_completed_event(event: dict[str, Any], turn_index: int, kind: str) -> 
         return UsageSample(turn_index, kind, "incomplete", None, None, None, "missing", "missing_terminal")
     response = event.get("response")
     projected = event.get("cache_metrics")
+    if isinstance(response, dict) and isinstance(projected, dict) and (
+        event.get("response_status", event.get("finish_reason")) == TERMINAL_OK
+        and response.get("status") not in (None, TERMINAL_OK)
+    ):
+        return UsageSample(turn_index, kind, "incomplete", None, None, None, "invalid", "conflicting_terminal")
     if isinstance(projected, dict) and event.get("response_status", event.get("finish_reason")) == TERMINAL_OK:
         total = projected.get("input_tokens")
         cached = projected.get("cache_hit_input_tokens")
@@ -133,13 +138,49 @@ def validate_session_prefixes(evidence: list[dict[str, Any]], expected_sessions:
     return True
 
 
+def linked_prefixes(evidence, sessions_by_side):
+    """Require one linked continuation per turn, not one assertion per session."""
+    items = {}
+    for row in evidence:
+        key = (row.get("side"), row.get("session_index"), row.get("turn_index"))
+        if not isinstance(key[0], str) or any(type(value) is not int for value in key[1:]) or key in items:
+            return False
+        items[key] = row
+    event_ids, session_ids, configurations = set(), set(), set()
+    for side, sessions in sessions_by_side.items():
+        for i, session in enumerate(sessions):
+            prior_id, prior_input = None, None
+            session_id = session[0].get("session_id") if session else None
+            if not isinstance(session_id, str) or not session_id or session_id in session_ids:
+                return False
+            session_ids.add(session_id)
+            for j, event in enumerate(session):
+                response = event.get("response")
+                response_id = (response.get("id") if isinstance(response, dict) else None) or event.get("response_id")
+                if not isinstance(response_id, str) or not response_id or response_id in event_ids or event.get("session_id") != session_id:
+                    return False
+                event_ids.add(response_id)
+                if j:
+                    row = items.pop((side, i, j), None)
+                    if row is None or row.get("response_id") != response_id or row.get("previous_response_id") != prior_id:
+                        return False
+                    previous, current = row.get("previous_input"), row.get("current_input")
+                    if not previous or (prior_input is not None and previous != prior_input):
+                        return False
+                    if not validate_session_prefixes([row], 1) or len(current) <= len(previous):
+                        return False
+                    if not row["fixed_fingerprint"]:
+                        return False
+                    configurations.add(row["fixed_fingerprint"])
+                    prior_input = current
+                prior_id = response_id
+    return not items and len(configurations) == 1
+
+
 def evaluate_sessions(mode: str, candidate_sessions: list[list[dict[str, Any]]], reference_sessions: list[list[dict[str, Any]]], *, reference_ok: bool, prefix_ok: bool, prefix_evidence: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     plan = build_plan(mode)
     expected_candidate = (plan["candidate_sessions"], plan["candidate_turns"])
     expected_reference = (plan["reference_sessions"], plan["reference_turns"])
-    if prefix_evidence is not None:
-        prefix_ok = prefix_ok and validate_session_prefixes(
-            prefix_evidence, expected_candidate[0] + expected_reference[0])
     candidate = []
     reference = []
     shape_ok = len(candidate_sessions) == expected_candidate[0] and all(len(session) == expected_candidate[1] for session in candidate_sessions)
@@ -151,11 +192,19 @@ def evaluate_sessions(mode: str, candidate_sessions: list[list[dict[str, Any]]],
     for session_index, session in enumerate(reference_sessions):
         for turn_index, event in enumerate(session):
             reference.append(parse_completed_event(event, session_index * 1000 + turn_index, "cold_start" if turn_index == 0 else "continuation"))
-    usable_reference = mode == "fixed_account" or (ref_shape_ok and reference_ok and all(sample.valid for sample in reference))
-    complete = shape_ok and (mode == "fixed_account" or ref_shape_ok) and all(sample.valid for sample in candidate + reference)
+    reference_rate = weighted_rate(reference)
+    usable_reference = mode == "fixed_account" or (
+        ref_shape_ok and reference_ok and all(sample.valid for sample in reference)
+        and reference_rate is not None and reference_rate >= 0.90
+        and not any(sample.abnormal_zero for sample in reference))
+    shape_complete = shape_ok and ref_shape_ok
+    prefix_ok = prefix_ok and shape_complete and bool(prefix_evidence) and linked_prefixes(
+        prefix_evidence, {"candidate": candidate_sessions, "reference": reference_sessions})
+    complete = shape_complete and all(sample.valid for sample in candidate + reference)
     result = conclude(mode=mode, candidate=candidate, reference_ok=usable_reference, complete=complete, prefix_ok=prefix_ok)
     result.update(candidate_sessions=len(candidate_sessions), reference_sessions=len(reference_sessions),
-                  candidate_samples=len(candidate), reference_samples=len(reference),
+                  candidate_samples=len(candidate), reference_samples=[s.__dict__ for s in reference],
+                  reference_sample_count=len(reference), reference_continuation_rate=reference_rate,
                   expected_candidate_sessions=expected_candidate[0], expected_candidate_turns=expected_candidate[1],
                   expected_reference_sessions=expected_reference[0], expected_reference_turns=expected_reference[1],
                   evidence_complete=complete, reference_shape_ok=ref_shape_ok, candidate_shape_ok=shape_ok)

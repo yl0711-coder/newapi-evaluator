@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -202,9 +202,12 @@ async def cache_acceptance_meta():
         "stream": True,
         "store": False,
         "modes": {mode: build_plan(mode) for mode in sorted(MODES)},
-        "thresholds": {"ordinary_rate": 0.90, "high_rate": 0.95, "max_abnormal_zero_hits": 1},
-        "execution": "mock_by_default",
+        "thresholds": {"ordinary_rate": 0.90, "high_rate": 0.95, "reference_min_rate": 0.90, "max_abnormal_zero_hits": 1},
+        "execution": "evaluate_imported_evidence_only",
     }
+
+
+CacheSession = Annotated[list[dict[str, Any]], Field(max_length=9)]
 
 
 class CacheAcceptanceEvaluateInput(BaseModel):
@@ -212,9 +215,9 @@ class CacheAcceptanceEvaluateInput(BaseModel):
     mode: Literal["quick", "formal", "fixed_account"] = "quick"
     candidate_events: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
     reference_events: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
-    candidate_sessions: list[list[dict[str, Any]]] = Field(default_factory=list, max_length=8)
-    reference_sessions: list[list[dict[str, Any]]] = Field(default_factory=list, max_length=8)
-    prefix_evidence: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
+    candidate_sessions: list[CacheSession] = Field(default_factory=list, max_length=8)
+    reference_sessions: list[CacheSession] = Field(default_factory=list, max_length=8)
+    prefix_evidence: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
     reference_ok: bool = False
     prefix_ok: bool = True
     complete: bool = False
@@ -227,23 +230,21 @@ async def evaluate_cache_acceptance(body: CacheAcceptanceEvaluateInput):
     This is intentionally an evidence endpoint. It does not send upstream
     requests, accept credentials, or turn a result into a channel decision.
     """
-    # Formal evidence must preserve session boundaries.  The legacy flat event
-    # shape cannot prove which events were cold starts, so it is incomplete even
-    # when a caller supplies optimistic completion booleans.
-    if body.mode == "formal" and not body.candidate_sessions:
-        return evaluate_sessions(body.mode, [], [], reference_ok=False, prefix_ok=False)
+    # Evidence must preserve session boundaries. Legacy flat events remain
+    # readable for diagnosis, but cannot prove the plan's continuation rounds.
     if body.candidate_sessions or body.reference_sessions:
-        strict_prefix = body.prefix_ok and (body.mode != "formal" or bool(body.prefix_evidence))
         return evaluate_sessions(body.mode, body.candidate_sessions, body.reference_sessions,
                                  reference_ok=body.reference_ok,
-                                 prefix_ok=strict_prefix,
+                                 prefix_ok=body.prefix_ok,
                                  prefix_evidence=body.prefix_evidence or None)
     candidate = [parse_completed_event(event, index, "cold_start" if index == 0 else "continuation")
                  for index, event in enumerate(body.candidate_events)]
-    conclusion = conclude(mode=body.mode, candidate=candidate, reference_ok=body.reference_ok,
-                          complete=body.complete, prefix_ok=body.prefix_ok)
+    conclusion = conclude(mode=body.mode, candidate=candidate, reference_ok=False,
+                          complete=False, prefix_ok=False)
     conclusion["reference_samples"] = [parse_completed_event(event, index, "continuation").__dict__
                                         for index, event in enumerate(body.reference_events)]
+    conclusion["reference_sample_count"] = len(conclusion["reference_samples"])
+    conclusion["reference_continuation_rate"] = None
     return conclusion
 
 

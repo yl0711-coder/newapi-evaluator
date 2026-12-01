@@ -63,6 +63,21 @@ class TimetableContractTests(unittest.TestCase):
         self.assertEqual(next(r['due'] for r in fold if r['clock'] == '01:30'), 1793511000)
         self.assertTrue(all(r['deadline'] - r['due'] == 600 for r in fold))
 
+    def test_existing_target_keys_are_independent_of_new_targets(self):
+        config = self.plan()['layered_config']
+        day = date(2026, 10, 8)
+        original = timetable.build_slots(self.plan(config), day)
+        mixed = timetable.build_slots(self.plan({**config, 'target_bindings': {
+            '1:gpt-6-astra:responses': {}, '2:gpt-6.1-sol:responses': {}}}), day)
+        self.assertEqual([r['slot_key'] for r in original],
+                         [r['slot_key'] for r in mixed if r['model'] == 'gpt-6-astra'])
+        self.assertEqual(len(mixed), 2 * len(original))
+
+    def test_unsupported_messages_fails_validation_before_queueing(self):
+        with self.assertRaisesRegex(ValueError, "固定 low"):
+            ScheduleInput(name='Synthetic only', daily_times='00:00',
+                          targets=[{'registry_channel_id': 1, 'model': 'claude-opus-4-8', 'protocol': 'anthropic'}])
+
     def test_legacy_sampling_upgrade_keeps_only_completely_empty_plans_empty(self):
         for mt, canary in (([], []), ([], ['10:00']), (['10:00'], []), (['10:00'], ['10:00'])):
             with self.subTest(mt=mt, canary=canary):
@@ -220,6 +235,84 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["registry_channel_id"] for r in ready], [self.channel["id"]])
         self.assertEqual(executor.select_ready_batch(self.now, active_groups=[self.channel["id"]]), [])
 
+    async def test_health_keeps_http_contract_but_reports_scheduler_failure(self):
+        from features.stability.app import scheduler
+        loop = asyncio.create_task(asyncio.Event().wait())
+        try:
+            with patch.object(scheduler, '_loop_task', loop), patch.object(scheduler, '_last_tick_failed', True):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
+                    response = await client.get('/api/health')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['status'], 'degraded')
+                self.assertFalse(response.json()['scheduler']['healthy'])
+        finally:
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
+
+    async def test_explicit_resume_cannot_recreate_cancelled_duplicate(self):
+        original = self.row()
+        alias = original['slot_key'] + ':synthetic-alias'
+        with self.registry.connect() as conn:
+            row = dict(conn.execute('SELECT * FROM integrity_sampling_occurrences WHERE slot_key=?',
+                                    (original['slot_key'],)).fetchone())
+            row.update(slot_key=alias, status='cancelled', reason='duplicate_occurrence')
+            conn.execute("INSERT INTO integrity_sampling_occurrences (" + ",".join(row) + ") VALUES (" +
+                         ",".join("?" for _ in row) + ")", tuple(row.values()))
+            conn.execute("UPDATE integrity_sampling_occurrences SET status='cancelled' WHERE slot_key=?",
+                         (original['slot_key'],))
+        with patch('time.time', return_value=self.now):
+            executor.resume_run(self.run)
+        self.assertEqual(timetable.get_slot(alias)['status'], 'cancelled')
+        await self.finish()
+        self.assertEqual(self.sent.count('candy-anchor'), 1)
+
+    async def test_report_is_read_only_and_card_uses_same_persisted_baseline(self):
+        from features.stability.app import round_cards
+        await self.finish()
+        self.now += 600
+
+        async def second(channel, probe, *, before_send):
+            if probe["id"] != "candy-anchor":
+                return await self.send(channel, probe, before_send=before_send)
+            await before_send()
+            return {"status": "completed", "text": json.dumps({"最少颗数": 29, "圆形": 12, "五角星形": 17})}
+
+        await self.finish(sender=second)
+        slots = timetable.slots(self.run)
+        late = [r for r in slots if r['clock'] == '10:10']
+        saved = next(r for r in late if r['method'] == 'modeltrace')['summary']['cross_round']
+        self.assertEqual(saved['status'], 'degraded')
+        self.assertIn('跨轮疑似下降', json.dumps(round_cards.cards(late), ensure_ascii=False))
+        self.assertEqual(report(run_id=self.run)['rows'][-1]['modeltrace']['cross_round'], saved)
+        self.assertEqual(timetable.slots(self.run), slots)
+
+    async def test_retention_keeps_pending_round_notifications_with_configured_hook(self):
+        await self.finish()
+        with patch('time.time', return_value=self.now):
+            storage.finish_run(self.run, 'completed', {})
+            storage.update_notification(self.run, 'disabled')
+        with patch.object(storage, 'get_setting', return_value='synthetic-sink'):
+            self.assertEqual(storage.prune_run_history(self.now + 6 * 86400, 5), 0)
+        self.assertIsNotNone(storage.get_run(self.run))
+
+    def test_large_round_card_paginates_cross_round_details(self):
+        from features.stability.app.round_cards import cards
+        rows = []
+        for i in range(70):
+            rows.append({
+                'registry_channel_id': i, 'model': 'synthetic', 'protocol': 'responses',
+                'method': 'modeltrace', 'status': 'completed', 'budget_date': '2030-02-01',
+                'clock': '10:00', 'schedule_id': 7,
+                'snapshot': {'timezone': 'Asia/Shanghai', 'card_labels': {f'{i}:synthetic:responses': '合成标签' * 31}},
+                'summary': {'comparison_version': 1, 'cross_round': {'status': 'degraded', 'baseline_due': 100},
+                            'question_result': {'valid': True, 'correct': False, 'count_correct': False}},
+            })
+        pages = cards(rows)
+        self.assertGreater(len(pages), 1)
+        serialized = [json.dumps({'msg_type': 'interactive', 'card': p}, ensure_ascii=False) for p in pages]
+        self.assertTrue(all(len(s.encode()) <= 20000 for s in serialized))
+        self.assertEqual(sum(s.count('基线 100') for s in serialized), 70)
+
     async def test_round_card_collects_both_failures_once(self):
         from features.stability.app import round_cards
         from unittest.mock import AsyncMock
@@ -252,7 +345,7 @@ class TimetableExecutionTests(unittest.IsolatedAsyncioTestCase):
             'snapshot': {'timezone': 'Asia/Shanghai', 'card_labels': {'7:gpt-6-astra:responses': 'Synthetic · 1x'}},
             'status': 'completed', 'method': 'modeltrace',
             'summary': {'question_result': {'valid': True, 'correct': False, 'count_correct': False, 'candy_total': 29},
-                        'cross_round': {'status': 'degraded'}},
+                        'cross_round': {'status': 'degraded'}, 'comparison_version': 1},
         }
         card = json.dumps(cards([base]), ensure_ascii=False)
         self.assertIn('跨轮疑似下降', card)

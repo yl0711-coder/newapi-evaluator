@@ -29,3 +29,11 @@ Anthropic 的 `cache_creation_input_tokens` 是缓存写入，不计入命中 To
 - `cache_status=not_reported` 表示没有可读的输入 usage；`unavailable` 表示有输入 Token 但上游没有缓存字段；`invalid` 表示字段非法、超界、缓存字段不成对或分母为零；这些状态都不能转成 0%。
 
 缓存命中率只说明上游本次响应报告了什么，不能证明缓存实际生效、计费金额或供应商内部路由。真实供应商验证仍须单独授权并保留原始上游证据边界。
+
+## Responses 续接验收
+
+这一专项与普通准入报告分开。页面仅显示模式说明；`POST /admission/api/cache-acceptance/evaluate` 只评估已采集、去敏证据，不发请求、不接收凭据、不修改渠道。旧的平铺事件可计算诊断统计，但因缺会话、参照与续接证据，一律只返回「待复测」。
+
+每组 `candidate_sessions` / `reference_sessions` 按模式提交完整事件。事件需有不重复的会话标识 `session_id` 和响应标识 `response.id`（投影可用 `response_id`）。每个非首轮需给一条 `prefix_evidence`：`side`、从零开始的 `session_index` 与 `turn_index`、`response_id`、`previous_response_id`、前后请求的有序前缀片段及固定配置指纹。片段可用按相同规则计算的摘要，不需上传原文。固定配置指纹排除账号与地址，在对照端使用相同协议、模型、请求参数和采样条件。首轮不算续接；来源和采样过程仍需独立留证，评估器不会把上报数据当作供应商身份认证。
+
+需要参照的模式中，参照须达到普通档命中线并且没有异常零命中，固定账号模式仍不需要参照。参照明细 `reference_samples` 继续返回数组，数量另见 `reference_sample_count`。

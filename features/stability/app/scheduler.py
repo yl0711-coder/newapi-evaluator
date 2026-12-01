@@ -31,6 +31,8 @@ _probe_semaphore: asyncio.Semaphore | None = None
 _probe_loop: asyncio.AbstractEventLoop | None = None
 _last_tick_at: float | None = None
 _last_retention_at: float | None = None
+_last_tick_failed = False
+_started_at: float | None = None
 
 
 def probe_semaphore() -> asyncio.Semaphore:
@@ -496,22 +498,27 @@ async def tick(now_epoch: float | None = None) -> None:
 
 
 async def _loop() -> None:
+    global _last_tick_failed
     while True:
         try:
             await tick()
+            _last_tick_failed = False
         except asyncio.CancelledError:
             raise
         except Exception:
+            _last_tick_failed = True
             logger.exception("scheduler tick failed")
         await asyncio.sleep(POLL_SECONDS)
 
 
 async def start() -> None:
-    global _last_retention_at, _loop_task
+    global _last_retention_at, _loop_task, _last_tick_at, _last_tick_failed, _started_at
     storage.recover_all_running()
     storage.recover_sending_notifications()
     _last_retention_at = None
     if not _loop_task or _loop_task.done():
+        _last_tick_at, _last_tick_failed = None, False
+        _started_at = time.time()
         from . import round_cards
         round_cards.recover()
         _loop_task = asyncio.create_task(_loop(), name="stability-scheduler")
@@ -540,8 +547,11 @@ async def stop() -> None:
 
 
 def status() -> dict[str, Any]:
+    running = bool(_loop_task and not _loop_task.done())
+    recent = _last_tick_at if _last_tick_at is not None else _started_at
+    healthy = running and not _last_tick_failed and recent is not None and time.time() - recent <= 3 * POLL_SECONDS
     return {
-        "running": bool(_loop_task and not _loop_task.done()),
+        "running": running, "healthy": healthy, "last_tick_failed": _last_tick_failed,
         "active_runs": len(_active),
         "active_notifications": len(_notifications),
         "max_concurrent_probes": MAX_CONCURRENT_PROBES,
