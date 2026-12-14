@@ -56,6 +56,58 @@ class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                          cache_metrics=dict(input_tokens=100, cache_hit_input_tokens=99, cache_status="reported"))
         self.assertFalse(parse_completed_event(projected, 1, "continuation").valid)
 
+    async def test_parsed_terminal_answer_must_agree_with_native_eligibility(self):
+        import json
+        from features.admission.main import parse_stream_line
+
+        for text, expected in ((None, True), ("fixture", True), ("", False), ("   ", False)):
+            with self.subTest(text=text):
+                payload = self.evidence("quick")
+                session = payload["candidate_sessions"][0]
+                event = session[1]
+                if text is not None:
+                    event["response"]["output"] = [{"type": "message", "content": [
+                        {"type": "output_text", "text": text}]}]
+                native = await self.evaluate(payload)
+                projection = parse_stream_line(json.dumps(event), "responses")
+                session[1] = dict(projection, session_id=event["session_id"])
+                parsed = await self.evaluate(payload)
+                for value in (native, parsed):
+                    self.assertEqual(value["valid_continuations"], 3 if expected else 2)
+                    self.assertEqual(value["admitted_continuation_rate"], .98 if expected else None)
+                    self.assertEqual(value["label"], "高缓存档通过" if expected else "待复测")
+
+        native = ev()
+        native["response"]["output"] = [{"type": "message", "content": [
+            {"type": "output_text", "text": "fixture"}]}]
+        for conflict in ("other", [], False):
+            with self.subTest(conflict=conflict):
+                sample = parse_completed_event(dict(native, final_content=conflict), 1, "continuation")
+                self.assertFalse(sample.valid)
+        self.assertTrue(parse_completed_event(dict(native, final_content="fixture"), 1, "continuation").valid)
+
+    def test_responses_optional_writes_survive_projection_and_share_the_input_total(self):
+        import json
+        from features.admission.main import parse_stream_line
+
+        for write, eligible in ((None, True), (0, True), (20, True), (21, False),
+                                (-1, False), (False, False), ("1", False), (1.5, False)):
+            with self.subTest(write=write):
+                event = ev(100, 80)
+                event["response"]["usage"]["input_tokens_details"]["cache_write_tokens"] = write
+                parsed = parse_stream_line(json.dumps(event), "responses")
+                metrics = parsed["cache_metrics"]
+                for source in (event, parsed, {**event, **parsed}):
+                    sample = parse_completed_event(source, 1, "continuation")
+                    self.assertEqual(sample.valid, eligible)
+                    self.assertEqual(sample.cache_write_tokens, write if eligible else None)
+                    self.assertEqual(weighted_rate([sample]), .8 if eligible else None)
+                if eligible:
+                    self.assertEqual(metrics["cache_total_input_tokens"], 100)
+                    self.assertEqual(metrics["cache_write_rate"], write / 100 if write is not None else None)
+                else:
+                    self.assertEqual(metrics["cache_status"], "invalid")
+
     def test_projection_cannot_override_a_failed_or_conflicting_native_event(self):
         metrics = dict(input_tokens=100, cache_hit_input_tokens=99, cache_status="reported")
         for change in ({"type": "response.failed"}, {"type": "response.in_progress"},
@@ -96,6 +148,31 @@ class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["label"], "待复测")
                 self.assertFalse(result["evidence_complete"])
                 self.assertIsNone(result["admitted_continuation_rate"])
+
+    async def test_previous_response_link_survives_terminal_projection(self):
+        import json
+        from features.admission.main import parse_stream_line
+
+        prior = "candidate-0-0"
+        for outer, nested, valid in (
+            (None, None, True), (None, prior, True), (prior, None, True), (prior, prior, True),
+            ("unrelated", None, False), (None, "unrelated", False), (prior, "unrelated", False),
+            (None, [], False), (False, prior, False), ("", None, False), (None, " ", False),
+        ):
+            with self.subTest(outer=outer, nested=nested):
+                payload = self.evidence("quick")
+                session = payload["candidate_sessions"][0]
+                event = session[1]
+                event["previous_response_id"] = outer
+                event["response"]["previous_response_id"] = nested
+                native = await self.evaluate(payload)
+                parsed = parse_stream_line(json.dumps(event), "responses")
+                session[1] = dict(parsed, session_id=event["session_id"])
+                projection = await self.evaluate(payload)
+                for result in (native, projection):
+                    self.assertEqual(result["evidence_complete"], valid)
+                    self.assertEqual(result["admitted_continuation_rate"], .98 if valid else None)
+                    self.assertEqual(result["label"], "高缓存档通过" if valid else "待复测")
 
     def test_explicit_zero_missing_and_invalid_are_distinct(self):
         for usage, expected in (({}, "not_reported"), ({"input_tokens": 10}, "unavailable"),

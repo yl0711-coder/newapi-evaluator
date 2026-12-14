@@ -30,11 +30,15 @@ def cache_usage(usage: Any, protocol: str) -> dict[str, Any]:
     anthropic = protocol == "anthropic"
     key = "input_tokens_details" if protocol == "responses" else "prompt_tokens_details"
     details = usage.get(key)
+    # Some Responses gateways report a write count beside cached_tokens.
+    # It is already part of the input total, never an extra denominator.
+    response_write = (details.get("cache_write_tokens")
+                      if protocol == "responses" and isinstance(details, dict) else None)
     has_cache = (any(k in usage for k in ("cache_read_input_tokens", "cache_creation_input_tokens"))
                  if anthropic else isinstance(details, dict) and "cached_tokens" in details)
     malformed = not anthropic and key in usage and details is not None and not isinstance(details, dict)
     if counts is None:
-        if malformed or has_cache:
+        if malformed or has_cache or response_write is not None:
             result["cache_status"] = "invalid"
         return result
     result["input_tokens"] = counts["input_tokens"]
@@ -43,13 +47,16 @@ def cache_usage(usage: Any, protocol: str) -> dict[str, Any]:
         return {**result, "cache_status": "invalid"}
     result.update(cache_total_input_tokens=total, cache_status="unavailable",
                   cache_rate_basis="total_input_tokens" if anthropic else "total_input_tokens_includes_cached_tokens")
+    hit = counts["cache_read_input_tokens"] if anthropic else counts["cached_tokens"]
+    write = counts["cache_creation_input_tokens"] if anthropic else response_write
+    if write is not None:
+        if tokens(write) is None or write > total or (hit is not None and hit + write > total):
+            return {**result, "cache_status": "invalid"}
+        result.update(cache_write_input_tokens=write, cache_write_rate=round(write / total, 6))
     if not has_cache:
         return result
-    hit = counts["cache_read_input_tokens"] if anthropic else counts["cached_tokens"]
     if anthropic:
-        write = counts["cache_creation_input_tokens"]
-        result.update(cache_write_input_tokens=write, cache_write_rate=round(write / total, 6),
-                      cache_rate_basis="uncached_input_plus_cache_read_and_write")
+        result["cache_rate_basis"] = "uncached_input_plus_cache_read_and_write"
     result.update(cache_hit_input_tokens=hit, cache_hit_rate=round(hit / total, 6),
                   cache_request_hit=hit > 0, cache_request_hit_rate=1.0 if hit > 0 else 0.0,
                   cache_status="reported")
@@ -111,3 +118,14 @@ def response_identity(event: dict) -> str | None:
     if any(not isinstance(value, str) or not value.strip() for value in values) or len(set(values)) > 1:
         return None
     return values[0] if values else ""
+
+
+def previous_response_identity(event: dict) -> str | None:
+    """Null is a valid omitted optional link. Preserve invalid links as an unmatchable blank ID."""
+    values = [obj["previous_response_id"] for obj in (event, event.get("response"))
+              if isinstance(obj, dict) and obj.get("previous_response_id") is not None]
+    if not values:
+        return None
+    if any(not isinstance(value, str) or not value.strip() or value != values[0] for value in values):
+        return ""
+    return values[0]

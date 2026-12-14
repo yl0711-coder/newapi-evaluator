@@ -10,7 +10,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from .evidence import cache_usage, response_identity, response_output, successful_evidence, valid_cache_counts
+from .evidence import (cache_usage, previous_response_identity, response_identity, response_output,
+                       successful_evidence, valid_cache_counts)
 
 
 MODES = {"quick", "formal", "fixed_account"}
@@ -54,6 +55,11 @@ def parse_completed_event(event: dict[str, Any], turn_index: int, kind: str) -> 
     for field in ("response_status", "finish_reason"):
         if field in event and event[field] != TERMINAL_OK:
             return reject("conflicting_terminal")
+    # The stream parser uses None for an omitted output snapshot. An explicit
+    # empty projection must not turn a rejected native answer into a pass.
+    final_content = event.get("final_content")
+    if final_content is not None and (not isinstance(final_content, str) or not final_content.strip()):
+        return reject("unusable_output")
     native = "response" in event
     if native:
         if (event.get("type") != "response.completed" or not isinstance(response, dict)
@@ -66,19 +72,18 @@ def parse_completed_event(event: dict[str, Any], turn_index: int, kind: str) -> 
             return reject("invalid_output")
         if refused or (answer is not None and not answer.strip()):
             return reject("unusable_output")
-        usage = response.get("usage")
-        metrics = cache_usage(usage, "responses")
-        details = usage.get("input_tokens_details") if isinstance(usage, dict) else None
-        write = details.get("cache_write_tokens") if isinstance(details, dict) else None
+        if answer is not None and final_content is not None and final_content != answer:
+            return reject("conflicting_output")
+        metrics = cache_usage(response.get("usage"), "responses")
     elif (isinstance(projected, dict) and
           (event.get("response_status") == TERMINAL_OK or event.get("finish_reason") == TERMINAL_OK)):
         metrics = projected
-        write = projected.get("cache_write_input_tokens")
     else:
         return reject("missing_terminal", "not_reported")
 
     total, hit = metrics.get("input_tokens"), metrics.get("cache_hit_input_tokens")
     status = metrics.get("cache_status")
+    write = metrics.get("cache_write_input_tokens")
     if projected is not None:
         if not isinstance(projected, dict):
             return reject("invalid_projection")
@@ -178,17 +183,15 @@ def linked_prefixes(evidence, sessions_by_side):
                 return False
             session_ids.add(session_id)
             for j, event in enumerate(session):
-                response = event.get("response")
                 response_id = response_identity(event)
                 if not response_id or response_id in event_ids or event.get("session_id") != session_id:
                     return False
                 if any(field in event and not _same_json(event[field], expected)
                        for field, expected in (("side", side), ("session_index", i), ("turn_index", j))):
                     return False
-                for source in (event, response):
-                    if (isinstance(source, dict) and source.get("previous_response_id") is not None
-                            and source["previous_response_id"] != prior_id):
-                        return False
+                previous_id = previous_response_identity(event)
+                if previous_id is not None and previous_id != prior_id:
+                    return False
                 event_ids.add(response_id)
                 if j:
                     row = items.pop((side, i, j), None)

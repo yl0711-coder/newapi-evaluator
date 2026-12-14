@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from shared.redaction import scrub
 from features.admission.evidence import (cache_usage, empty_cache_metrics as _empty_cache_metrics,
-                                         response_identity, response_output)
+                                         previous_response_identity, response_identity, response_output)
 from features.token_usage.domain import tokens as reported_token_count
 
 
@@ -491,6 +491,7 @@ def _stream_event(
     actual_model: str = "",
     upstream_request_id: str = "",
     response_id: str | None = "",
+    previous_response_id: str | None = None,
     wire_type: str = "",
     system_fingerprint: str = "",
     response_status: str = "",
@@ -518,6 +519,7 @@ def _stream_event(
         "actual_model": actual_model,
         "upstream_request_id": upstream_request_id,
         **({"response_id": response_id} if response_id != "" else {}),
+        **({"previous_response_id": previous_response_id} if previous_response_id is not None else {}),
         "wire_type": wire_type,
         "system_fingerprint": system_fingerprint,
         "response_status": response_status,
@@ -542,6 +544,7 @@ def _response_metadata(payload: dict[str, Any]) -> dict[str, str | None]:
     return {
         "wire_type": str(payload.get("type") or ""),
         "response_id": response_identity(payload),
+        "previous_response_id": previous_response_identity(payload),
         "actual_model": str(payload.get("model") or response.get("model") or message.get("model") or ""),
         "upstream_request_id": str(payload.get("id") or response.get("id") or message.get("id") or ""),
         "system_fingerprint": str(

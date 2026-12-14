@@ -59,6 +59,23 @@ class AdmissionReportingTests(unittest.TestCase):
         report.update(measurements=[row], responses=[answer])
         self.assertEqual(reporting.finalize_report(report)["summary"]["cache"]["candidate"]["rate"], .1)
 
+    def test_answer_role_and_question_variant_must_match_the_measured_request(self):
+        report = base_report()
+        row = dict(measurement(2, "q1", "candidate"), variant_id="v1",
+                   cache_status="reported", cache_hit_input_tokens=90, cache_total_input_tokens=100)
+        answer = dict(round=2, question_id="q1", side="candidate", pair_id=row["pair_id"], content="synthetic")
+        for extra, eligible in (({}, True), ({"round_role": "evaluated", "variant_id": "v1"}, True),
+                                ({"round_role": "warmup"}, False), ({"variant_id": "v2"}, False),
+                                ({"variant_id": False}, False), ({"pair_id": 0}, False)):
+            with self.subTest(extra=extra):
+                report.update(measurements=[row], responses=[dict(answer, **extra)])
+                for build in (reporting.finalize_report, reporting.public_report):
+                    cache = build(report)["summary"]["cache"]["candidate"]
+                    self.assertEqual(cache["observed_requests"], 1)
+                    self.assertEqual(cache["reported_requests"], int(eligible))
+                    self.assertEqual(cache["excluded_requests"], int(not eligible))
+                    self.assertEqual(cache["rate"], .9 if eligible else None)
+
     def test_incomplete_or_impossible_usage_does_not_change_any_denominator(self):
         report = {"rounds": 2, "warmup_rounds": 1}
         good = dict(measurement(2, "ok", "candidate"), cache_status="reported", cache_hit_input_tokens=0,

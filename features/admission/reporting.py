@@ -242,8 +242,17 @@ def _cache_sample_matches(item: dict, answers: dict | None) -> bool:
     if answers is None:
         return True
     response = answers.get((item["round"], item["question_id"], item["side"]))
-    return bool(response and isinstance(response.get("content"), str) and response["content"].strip()
-                and (not response.get("pair_id") or not item.get("pair_id") or item["pair_id"] == response["pair_id"]))
+    if (not response or not isinstance(response.get("content"), str) or not response["content"].strip()
+            or response.get("round_role", "evaluated") != "evaluated"):
+        return False
+    # Legacy rows can omit these identities. When present they must agree.
+    for field in ("pair_id", "variant_id"):
+        measured, answered = item.get(field), response.get(field)
+        if any(value is not None and not isinstance(value, str) for value in (measured, answered)):
+            return False
+        if measured and answered and measured != answered:
+            return False
+    return True
 
 
 def _cache_side_summary(measurements: list[dict[str, Any]], answers: dict | None) -> dict[str, Any]:

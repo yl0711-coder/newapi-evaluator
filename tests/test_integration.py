@@ -450,6 +450,12 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 for side in ("candidate", "reference")
             ],
         }
+        # A legacy answer omitted the variant. An explicit "original" on
+        # the other side conflicts with its non-original measured variant.
+        for row in payload["measurements"]:
+            row.update(variant_id="v2", cache_status="reported",
+                       cache_total_input_tokens=40, cache_hit_input_tokens=10)
+        payload["responses"][1]["variant_id"] = "original"
         response = await self.client.post("/admission/api/reports", json=payload)
         self.assertEqual(response.status_code, 201, response.text)
         saved = response.json()
@@ -462,6 +468,10 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("synthetic raw evidence", ordinary.text)
         detail = (await self.client.get(f"/admission/api/reports/{saved['id']}")).json()
         self.assertEqual(detail["responses"][0]["raw_response"], "synthetic raw evidence")
+        for view in (saved, detail, ordinary.json()):
+            cache = view["summary"]["cache"]
+            self.assertEqual(cache["candidate"]["rate"], .25)
+            self.assertIsNone(cache["reference"]["rate"])
         self.assertNotIn("candidate.example", ordinary.text)
 
     async def test_scheduled_report_waits_for_configured_delay(self):

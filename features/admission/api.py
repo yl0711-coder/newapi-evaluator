@@ -85,7 +85,8 @@ class ReportResponseInput(BaseModel):
     raw_response_truncated: bool = False
     pair_id: str = Field(default="", max_length=160)
     round_role: Literal["warmup", "evaluated"] = "evaluated"
-    variant_id: str = Field(default="original", max_length=80)
+    # Missing legacy answer metadata is not evidence of the original variant.
+    variant_id: str = Field(default="", max_length=80)
     prompt: str = Field(default="", max_length=20_000)
 
     @model_validator(mode="after")
