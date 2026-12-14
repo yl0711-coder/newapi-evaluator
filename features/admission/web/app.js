@@ -309,6 +309,20 @@ function renderReport() {
   for (const id of ['export-html','export-technical-html','export-json']) $(id).disabled = !report;
 }
 
+async function viewHistoryReport(id) {
+  selectedJobId=null;
+  const generation=++queueGeneration;
+  try {
+    const saved=await Workbench.api('./api/reports/'+id);
+    if(generation!==queueGeneration)return;
+    report=saved;
+    $('stop').hidden=true;
+    $('run-status').textContent='历史报告 #'+id+' · '+endpointText(saved.candidate)+' → '+endpointText(saved.reference);
+    renderReport();
+    $('report-panel').scrollIntoView({behavior:'smooth'});
+  } catch(error) { $('error').textContent=error.message; }
+}
+
 async function loadReportHistory() {
   const history = (await Workbench.api('./api/reports')).reports, root = $('report-history');
   $('report-history-count').textContent = history.length ? `已保存 ${history.length} 条 · 最多保留最近 30 条` : '暂无记录 · 最多保留最近 30 条';
@@ -319,7 +333,7 @@ async function loadReportHistory() {
     const facts = item.single ? `${when} · ${item.overall_label}` : `${when} · ${reportStatus[item.status] || item.status}\n${item.overall_label || '旧版报告'}\n候选端独有异常：${item.candidate_only ?? '-'} · 共同异常：${item.shared ?? '-'} · 有效题对：${item.valid_pairs ?? '-'}`;
     const actions = Workbench.node('div','','actions'), view = Workbench.node('button','查看报告','secondary'), download = Workbench.node('button','下载 JSON','secondary'), remove = Workbench.node('button','删除','secondary');
     for (const button of [view,download,remove]) button.type = 'button';
-    view.addEventListener('click',async()=>{ try { selectedJobId = null; queueGeneration++; const generation=queueGeneration; const saved=await Workbench.api(`./api/reports/${item.id}`); if(generation!==queueGeneration)return; report=saved; $('stop').hidden=true; $('run-status').textContent=`历史报告 #${item.id} · ${endpointText(saved.candidate)} → ${endpointText(saved.reference)}`; renderReport(); $('report-panel').scrollIntoView({behavior:'smooth'}); } catch (error) { $('error').textContent = error.message; } });
+    view.addEventListener('click',()=>viewHistoryReport(item.id));
     download.addEventListener('click',async()=>{ try { const saved=await Workbench.api(`./api/reports/${item.id}`); Workbench.download(saved,exportFilename(saved,'technical','json')); } catch (error) { $('error').textContent = error.message; } });
     remove.addEventListener('click',async()=>{ if (!confirm(`删除准入报告 #${item.id}？`)) return; try { await Workbench.api(`./api/reports/${item.id}`,{method:'DELETE'}); if(report?.id===item.id){report=null;renderedReport='';$('report-panel').hidden=true;$('run-status').textContent=`报告 #${item.id} 已删除。`;selectedJobId=null;queueGeneration++;} await loadReportHistory(); } catch (error) { $('error').textContent = error.message; } });
     actions.append(view,download,remove); card.append(title,Workbench.node('p',facts,'hint history-facts'),actions); return card;
@@ -474,6 +488,8 @@ $('export-technical-html').addEventListener('click',()=>report&&Workbench.downlo
     new Option(`${preset.provider} · ${preset.label}`, preset.id)));
   syncModelPolicy();
   await Promise.all([loadSharedModels(),loadReferences(),loadReportHistory()]);
+  const historyId=new URLSearchParams(location.search).get('report');
+  if(/^[1-9][0-9]{0,18}$/.test(historyId)) await viewHistoryReport(historyId);
   await loadQueue();
   setInterval(pollQueue,1500);
 })().catch(error=>{$('error').textContent=error.message;});

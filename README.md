@@ -4,6 +4,8 @@
 
 完整模式提供 [AI HTTP API 与批量准入](docs/ai-api.md)，工作台首页可打开 OpenAPI。
 
+在已登录的上游个人密钥页，可用 [Edge 扩展](docs/edge-key-creator.md) 按分组新建测试 Key，发起临时准入（默认参照占位），核对报告后再勾选要同步到 Eval 的分组。
+
 ## 启动
 
 需要 Python 3.10+。首次安装：

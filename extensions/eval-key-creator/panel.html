@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eval · 新建测试密钥</title>
+<link rel="stylesheet" href="panel.css">
+<main>
+<header><strong>Eval</strong><span>上游工具</span><em>仅新增</em></header>
+<h1>新建测试密钥</h1>
+<p id="source">请从已登录的上游密钥列表打开扩展。</p>
+<div id="setup">
+<p>创建时不访问 Eval。请回到第一页顶部，按创建时间倒序，清除筛选并关闭编辑窗口。</p>
+<button id="scan" disabled>读取可用分组</button>
+</div>
+<section id="choices" hidden>
+<h2>选择分组 <small id="count"></small></h2>
+<div id="groups"></div>
+<p>沿用上游新建表单的默认额度和有效期，可能不限额、永不过期。提交前请核对分组及倍率。</p>
+<label class="check"><input id="agree" type="checkbox">同意按上游默认值在当前站点创建测试 Key</label>
+<button id="create" disabled>在上游新建</button>
+</section>
+<div id="status" role="status" aria-live="polite"></div>
+<ol id="results"></ol>
+<section id="review" hidden>
+<p>请保留当前窗口，关闭会清空待同步列表。测试和上线分别勾选。</p>
+<label>模型接口地址<input id="base" type="url" autocomplete="off"></label>
+<section id="admission">
+<h2>准入测试 <small>不登记渠道</small></h2>
+<fieldset id="testForm">
+<div id="targets"></div>
+<label>模型 ID<input id="model" list="models" maxlength="160" placeholder="输入模型名或从 Eval 加载" autocomplete="off"></label>
+<datalist id="models"></datalist>
+<div class="params">
+<label>协议<select id="protocol"><option value="responses">Responses</option><option value="openai">Chat</option><option value="anthropic">Messages</option><option value="gemini">Gemini</option></select></label>
+<label>轮数<input id="rounds" type="number" value="2" min="1" max="5" required></label>
+<label>并发数<input id="concurrency" type="number" value="4" min="1" max="100" required></label>
+</div>
+<label class="check"><input type="checkbox" id="all">全部选中分组同时启动</label>
+<label>参照端<select id="reference"><option value="">占位符（不发送请求）</option></select></label>
+<button id="catalog" class="secondary">加载 Eval 常用模型和可选参照</button>
+<p id="estimate"></p>
+<label class="check"><input id="live" type="checkbox">同意将所选新 Key 提交给 Eval 发起真实测试，可能产生费用</label>
+<button id="test" disabled>发起准入测试</button>
+</fieldset>
+<p id="testNotice" role="status"></p>
+<div id="outcomes"></div>
+<button id="resume" class="secondary" hidden>按原批次恢复</button>
+<button id="cancel" class="secondary" hidden>停止本批测试</button>
+<p>成功返回数仅统计正式轮，请在 <a href="https://eval.nexusapi.link/admission/" target="_blank" rel="noopener noreferrer">Eval 准入报告</a> 核对答案。测试不会自动上线。</p>
+</section>
+<h2>测试后选择同步分组</h2>
+<div id="pending"></div>
+<label>Eval 渠道名称前缀<input id="name" maxlength="64" autocomplete="off"></label>
+<p>同步时需在本浏览器登录 <a href="https://eval.nexusapi.link/" target="_blank" rel="noopener noreferrer">eval.nexusapi.link ↗</a>。选中的分组会新增为已上线渠道。</p>
+<button id="sync" disabled>同步到 Eval</button>
+<p id="notice" role="status"></p>
+</section>
+<footer>不会修改或删除已有密钥。请保留此窗口，可最小化后测试。执行期间请勿切换账号。</footer>
+</main>
+<script src="sites.js"></script><script src="panel.js"></script><script src="admission.js"></script>
+</html>

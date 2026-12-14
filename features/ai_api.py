@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from features.admission import api as admission, reporting
 from features.channel_monitor.domain import candy_probe, grade_candy
@@ -19,7 +19,7 @@ from features.integrity.transport import send_probe
 from features.model_coverage.catalog import Catalog
 from features.protocol_admission.models import PlanInput, StartInput, ModelTarget
 from features.stability.app import main as stability
-from shared.registry import Conflict, RegistryError, get_registry
+from shared.registry import Conflict, RegistryError, get_registry, normalize
 
 PREFIX = "/api/ai/v1"
 Id = Annotated[int, Field(gt=0, strict=True, le=2**63 - 1)]
@@ -66,6 +66,29 @@ class Batch(Live):
     rounds: int = Field(default=2, ge=1, le=admission.MAX_ADMISSION_ROUNDS)
     concurrency: Literal["all"] | Id = Field(default=4, description="同时运行的目标渠道数，all 表示全部")
     idempotency_key: str = Field(min_length=1, max_length=128, description="每批唯一，重试不变")
+
+
+class TemporaryCandidate(Input):
+    name: str = Field(min_length=1, max_length=160)
+    api_key: SecretStr = Field(min_length=1, max_length=4096)
+
+
+class TemporaryBatch(Live):
+    base_url: str = Field(min_length=1, max_length=1000)
+    candidates: list[TemporaryCandidate] = Field(min_length=1, max_length=100)
+    model: Model
+    protocol: admission.engine.AdmissionProtocol = "responses"
+    rounds: int = Field(default=2, ge=1, le=admission.MAX_ADMISSION_ROUNDS)
+    concurrency: Literal["all"] | Id = 4
+    reference_channel_id: Id | None = Field(default=None, description="留空时参照占位，不发送")
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class TemporaryCompare(Input):
+    candidate: admission.CandidateInput
+    reference: admission.AdmissionSelection | None
+    rounds: int
+    injection_probe: Literal[False] = False
 
 
 class BatchItem(BaseModel):
@@ -135,6 +158,53 @@ async def submit_batch(body):
             await manager.enqueue(selection, idempotency_key=f"batch:{batch_id}:{key}",
                                   batch={"id": batch_id, "channel_id": key, "require_online": body.channel_ids == "online",
                                          "single_side": None if body.reference_channel_id else body.target_side})
+        except (KeyError, RegistryError, ValueError):
+            store.reject_batch_channel(batch_id, key)
+    return batch_result(store, batch_id)
+
+
+async def submit_temporary(body: TemporaryBatch) -> BatchResult:
+    manager = await admission._manager()
+    registry, store = manager.registry, manager.store
+    count = len(body.candidates)
+    limit = count if body.concurrency == "all" else min(body.concurrency, count)
+    if manager.batch_limit and limit > manager.batch_limit:
+        raise HTTPException(422, f"超出服务并发上限 {manager.batch_limit}")
+    if not body.base_url.startswith("https://"):
+        raise RegistryError("临时渠道需要 HTTPS")
+    reference = None
+    if body.reference_channel_id is not None:
+        registry.resolve(body.reference_channel_id)
+        reference = admission.AdmissionSelection(channel_id=body.reference_channel_id,
+                                                  model=body.model, protocol=body.protocol)
+    candidates, fingerprints = [], []
+    public_fields = [body.model, body.base_url, *(item.name for item in body.candidates)]
+    for item in body.candidates:
+        clean = normalize({"base_url": body.base_url, "api_key": item.api_key.get_secret_value()})
+        if any(clean["api_key"] in field for field in public_fields):
+            raise RegistryError("展示字段不能包含凭据")
+        candidates.append(admission.CandidateInput(name=item.name, base_url=clean["base_url"],
+                          api_key=clean["api_key"], model=body.model, protocol=body.protocol))
+        fingerprints.append(registry.connection_fingerprint(clean))
+    if len(set(fingerprints)) != count or len({c.name for c in candidates}) != count:
+        raise RegistryError("临时候选重复")
+    # SecretStr serializes as a mask. Bind the actual connections without storing plaintext.
+    digest = hashlib.sha256(json.dumps([body.model_dump(mode="json"), fingerprints],
+                                        sort_keys=True).encode()).hexdigest()
+    batch_id = hashlib.sha256(("temporary:" + body.idempotency_key).encode()).hexdigest()[:32]
+    # Negative ordinals are batch-local, never registry IDs.
+    ids = store.reserve_batch(batch_id, digest, list(range(-1, -count-1, -1)), limit)
+    previous = {item["channel_id"]: item for item in store.batch(batch_id)["items"]}
+    for key, candidate in zip(ids, candidates, strict=True):
+        if key in previous:
+            if previous[key]["state"] == "waiting_credentials":
+                manager.supply(previous[key]["task_id"], candidate.api_key.get_secret_value())
+            continue
+        try:
+            await manager.enqueue(TemporaryCompare(candidate=candidate, reference=reference, rounds=body.rounds),
+                idempotency_key=f"temporary:{batch_id}:{key}",
+                batch={"id": batch_id, "temporary": True, "channel_id": key,
+                       "single_side": None if reference else "candidate"})
         except (KeyError, RegistryError, ValueError):
             store.reject_batch_channel(batch_id, key)
     return batch_result(store, batch_id)
@@ -238,6 +308,11 @@ def create_api():
         return {"kind": "candy", "model": target.channel["model"],
                 "answer_correct": grade_candy(raw.get("text")) if valid else None,
                 **select(raw, "status", "latency_ms", "input_tokens_reported", "output_tokens_reported")}
+
+    @api.post("/admission/temporary", operation_id="startTemporaryAdmission", status_code=202)
+    async def start_temporary(body: TemporaryBatch) -> BatchResult:
+        """临时分组准入，不写渠道库。默认仅发候选，channel_id 为 -1、-2 等输入顺序编号。使用批次接口查询与取消。"""
+        return await submit_temporary(body)
 
     @api.post("/admission/batches", operation_id="startAdmissionBatch", status_code=202)
     async def start_batch(body: Batch) -> BatchResult:

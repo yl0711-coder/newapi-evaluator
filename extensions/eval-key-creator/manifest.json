@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Eval · 新建测试密钥",
+  "description": "在当前上游按分组新建测试密钥，可选临时准入测试，手动勾选通过的分组新增到 Eval。",
+  "version": "0.3.0",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "为当前上游新建测试密钥"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; base-uri 'none'"
+  },
+  "host_permissions": [
+    "https://eval.nexusapi.link/*"
+  ]
+}

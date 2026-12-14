@@ -707,6 +707,11 @@ async function run() {
   checks.push('gemini_compatible_chat_still_runs');
   checks.push('queued_cancel_sends_zero_requests');
   phase = 'report_history_export';
+  const direct = await browser.newPage();
+  await direct.goto(base + '/admission/?report='+firstResult.report_id);
+  await direct.waitForFunction(id=>document.querySelector('#run-status').textContent.includes('历史报告 #'+id+' ·'),firstResult.report_id);
+  assert.equal(await direct.locator('#pair-summary tr').count(),6);
+  await direct.close();
   await page.locator('#report-history-panel > summary').click();
   await page.locator('#refresh-reports').click();
   await until(() => page.locator('#report-history article').count().then(count => count === 3), 'Completed and canceled reports appear in history');

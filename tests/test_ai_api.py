@@ -252,3 +252,72 @@ class AITests(unittest.IsolatedAsyncioTestCase):
         await self.manager.start()
         self.assertEqual((await self.client.get(url)).json()["counts"], {"failed":1})
         self.assertEqual(len(self.sent),1)
+
+    def temporary_body(self):
+        return {**{k:v for k,v in self.body.items() if k != "channel_ids"},
+                "base_url":"https://upstream.example/v1",
+                "candidates":[{"name":f"group-{i}", "api_key":f"synthetic-tmp-secret-{i}"} for i in range(2)]}
+
+    async def test_temporary_without_registry_parallel_and_no_reference(self):
+        body = self.temporary_body()
+        self.gate.set()
+        before = self.registry.list()
+        with patch.object(self.registry, "resolve", side_effect=AssertionError("unexpected registry lookup")):
+            result = await self.client.post("admission/temporary", json=body)
+            self.assertEqual(result.status_code, 202, result.text)
+            url = "admission/batches/" + result.json()["batch_id"]
+            async with asyncio.timeout(10):
+                while not (state := (await self.client.get(url)).json())["done"]:
+                    await asyncio.sleep(.02)
+        self.assertEqual(state["counts"], {"succeeded":2})
+        self.assertEqual([x["channel_id"] for x in state["items"]], [-1, -2])
+        for item in state["items"]:
+            job = self.manager.public(item["task_id"])
+            self.assertNotIn("synthetic-tmp-secret", json.dumps(job))
+            self.assertNotIn("channel_id", job["report"]["candidate"])
+            self.assertEqual(job["report"]["reference"]["base_url"], "https://placeholder.invalid/v1")
+            self.assertEqual(item["metrics"]["ok"], 6)
+        self.assertEqual(self.registry.list(),before)
+        self.assertEqual((await self.client.post("admission/temporary", json=body)).status_code, 202)
+        body["candidates"][0]["api_key"] = "synthetic-changed-key"
+        self.assertEqual((await self.client.post("admission/temporary", json=body)).status_code,409)
+        self.assertEqual([h for h,_ in self.sent], ["upstream.example"]*12)
+        self.manager.token_check.assert_not_awaited()
+        self.assertNotIn(b"synthetic-tmp-secret", self.manager.store.path.read_bytes())
+
+    async def test_temporary_confirmation_and_validation(self):
+        body = self.temporary_body()
+        for change in ({"confirm_live":False}, {"target_side":"reference"}, {"base_url":"http://example.org"},
+                       {"channel_ids":"all"}, {"candidates":[]}, {"candidates":body["candidates"][:1]*2},
+                       {"model":body["candidates"][1]["api_key"]}, {"rounds":6}, {"reference_channel_id":0}):
+            response = await self.client.post("admission/temporary", json={**body, **change})
+            self.assertEqual(response.status_code,422,response.text)
+            self.assertNotIn("synthetic-tmp-secret",response.text)
+        self.assertFalse(self.sent)
+
+    async def test_temporary_real_reference_and_cancel(self):
+        body = self.temporary_body()
+        body.update(reference_channel_id=self.ids[0],concurrency=1)
+        self.manager.token_check = None
+        response = await self.client.post("admission/temporary",json=body)
+        self.assertEqual(response.status_code,202)
+        await self.wait_sent(2)
+        self.assertEqual({h for h,_ in self.sent},{"upstream.example","c0.example"})
+        url = "admission/batches/" + response.json()["batch_id"]
+        self.assertEqual((await self.client.post(url+"/cancel")).json()["counts"],{"cancelled":2})
+
+    async def test_temporary_restart_requires_original_credentials(self):
+        body = self.temporary_body()
+        response = await self.client.post("admission/temporary",json=body)
+        await self.wait_sent(2)
+        await self.manager.stop()
+        await self.manager.start()
+        url = "admission/batches/" + response.json()["batch_id"]
+        self.assertEqual((await self.client.get(url)).json()["counts"],{"waiting_credentials":2})
+        self.gate.set()
+        self.assertEqual((await self.client.post("admission/temporary",json=body)).status_code,202)
+        async with asyncio.timeout(10):
+            while not (state := (await self.client.get(url)).json())["done"]:
+                await asyncio.sleep(.02)
+        self.assertEqual(state["counts"],{"succeeded":2})
+        self.assertEqual(len(self.sent),12)

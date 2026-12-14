@@ -59,7 +59,8 @@ class AdmissionManager:
                 if job["state"] not in TERMINAL:
                     try:
                         self._verify_contract(job["configuration"])
-                        if job["configuration"].get("batch") and job["state"] == "waiting_credentials":
+                        batch = job["configuration"].get("batch")
+                        if batch and not batch.get("temporary") and job["state"] == "waiting_credentials":
                             self.supply(job["id"], self._batch_target(job["configuration"])["api_key"])
                     except (RegistryError, KeyError, ValueError):
                         self.store.reject_contract(job["id"])
@@ -97,7 +98,7 @@ class AdmissionManager:
 
     def _reference(self, configuration):
         if batch := configuration.get("batch"):
-            target = self._batch_target(configuration)
+            target = None if batch.get("temporary") else self._batch_target(configuration)
             if batch["single_side"] == "candidate":
                 return {**configuration["reference"], "api_key": "unused-placeholder"}
             if batch["single_side"] == "reference":
@@ -148,11 +149,16 @@ class AdmissionManager:
                 "thresholds": binding["thresholds"], "condition_hash": binding["condition_hash"]}
 
     async def enqueue(self, body, *, idempotency_key=None, batch=None):
-        if body.candidate.model != body.reference.model:
+        single = batch and batch["single_side"]
+        if body.reference is None and not (single == "candidate" and batch.get("temporary")):
+            raise RegistryError("缺少参照渠道")
+        if body.reference and body.candidate.model != body.reference.model:
             raise RegistryError("成对测试要求候选端与参照端使用相同的请求模型名")
         candidate = normalize({"base_url": body.candidate.base_url, "api_key": body.candidate.api_key.get_secret_value()})
-        channel = self.registry.resolve(body.reference.channel_id)
-        secrets = [candidate["api_key"], channel["api_key"]]
+        channel = self.registry.resolve(body.reference.channel_id) if body.reference else None
+        secrets = [candidate["api_key"]]
+        if channel:
+            secrets.append(channel["api_key"])
         if any(secret in body.candidate.model for secret in secrets) or body.candidate.model.lower().startswith(("sk-", "bearer ")):
             raise RegistryError("模型名不能包含凭据")
         identity = hashlib.sha256((idempotency_key or uuid4().hex).encode()).hexdigest()
@@ -162,11 +168,10 @@ class AdmissionManager:
             "injection_probe": body.injection_probe,
             "candidate": {"base_url": candidate["base_url"], "name": body.candidate.name or "未记录渠道名称", "model": body.candidate.model, "protocol": body.candidate.protocol},
             "reference": {**body.reference.model_dump(), "name": channel["name"] or "未记录渠道名称", "scope": channel["scope"],
-                           "multiplier": channel["multiplier"], "status": channel["status"], "base_url": channel["base_url"]},
+                           "multiplier": channel["multiplier"], "status": channel["status"], "base_url": channel["base_url"]} if channel else {},
             "candidate_identity": self.registry.connection_fingerprint(candidate),
-            "reference_identity": self.registry.connection_fingerprint(channel),
+            "reference_identity": self.registry.connection_fingerprint(channel) if channel else None,
         }
-        single = batch and batch["single_side"]
         if single:
             inactive = "reference" if single == "candidate" else "candidate"
             configuration[inactive] = {"base_url": "https://placeholder.invalid/v1", "name": "占位（不发送）",
@@ -174,14 +179,15 @@ class AdmissionManager:
             configuration[inactive + "_identity"] = None
         if batch:
             configuration["batch"] = batch
-            configuration[single or "candidate"]["channel_id"] = batch["channel_id"]
+            if not batch.get("temporary"):
+                configuration[single or "candidate"]["channel_id"] = batch["channel_id"]
         for endpoint in (configuration["candidate"], configuration["reference"]):
             if endpoint["protocol"] == "gemini":
                 try:
                     engine.gemini_stream_url(endpoint["base_url"], endpoint["model"])
                 except ValueError as exc:
                     raise RegistryError(str(exc)) from None
-        token_supported = engine.supports_token_check(body.candidate.protocol, body.reference.protocol)
+        token_supported = engine.supports_token_check(body.candidate.protocol, configuration["reference"]["protocol"])
         token_enabled = not single and token_supported and self.token_check is not None
         if token_enabled:
             try:
@@ -205,9 +211,7 @@ class AdmissionManager:
                 "version": 2, "run_id": run_id, "created_at": datetime.now(timezone.utc).isoformat(),
                 "status": "running", "rounds": body.rounds, "warmup_rounds": 1 if body.rounds >= 2 else 0,
                 "candidate": configuration["candidate"],
-                "reference": {"base_url": channel["base_url"], "name": channel["name"], "channel_id": channel["id"],
-                              "scope": channel["scope"], "multiplier": channel["multiplier"], "status": channel["status"],
-                              "model": body.reference.model, "protocol": body.reference.protocol},
+                "reference": configuration["reference"],
                 "questions": [{key: q[key] for key in ("id", "title", "difficulty", "prompt")} for q in engine.questions_for(body.injection_probe)],
                 "responses": [], "measurements": [],
             }
@@ -217,7 +221,6 @@ class AdmissionManager:
                 report["batch_id"] = batch["id"]
                 report["single_side"] = single
             if single:
-                report["reference"] = configuration["reference"]
                 steps = [step for step in steps if step.endswith(":" + single)]
             if token_enabled:
                 steps += [f"token:{side}:{pair_index}" for pair_index in (0, 1) for side in ("candidate", "reference")]

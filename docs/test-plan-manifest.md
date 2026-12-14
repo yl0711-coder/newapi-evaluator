@@ -78,3 +78,5 @@ Python 环境来自当前候选的 `requirements.txt`；专项门禁还需要 No
 整体默认预算 1800 秒，可用 `--overall-budget` 配置正有限秒数。执行器预登记六组，用各自隔离的 `HOME`、临时目录和数据目录运行，按有效时限终止自己创建的进程组。每组 stdout/stderr 和退出码写入 `<suite_id>.log` 与 `summary.json`。超时、取消、信号/未知退出及依赖缺口在无已知失败时为 `incomplete`，未运行组为 `not_run`；已有确定失败时该组和总体保持 `failed`，同时保留中断 `reason` 与 `timed_out`，不因其他组成功改为通过。汇总的 `complete` 表示记录完成，不表示测试通过；总体 `passed` 才返回 0，取消返回 130（质量状态仍可为 `failed`），其余返回 1。
 
 两个浏览器组只使用隔离工作台、合成签名调用方和回环 Mock；清单登记与本地通过都不证明真实 Monitor 联调、生产命中或容量。专项门禁不能代替工作台全量清单、最终 SHA 的独立验收与适用容器检查。
+
+`admission` 和 `integrity` 包含 `edge-key-browser`（120 秒）。使用隔离浏览器配置、合成上游页面和临时 Registry 检查上游原生生成密钥、名称无随机后缀、同名跳过、创建期间零 Eval 请求、临时准入占位与双端选择、断线恢复与取消、手动勾选部分分组同步、冲突停止和已有密钥保护。测试副本将目标替换为 .invalid，赋予两个模拟站点权限以替代操作工具栏。未验证真实站点、工具栏授权或线上写入。tests.test_ai_api 使用隔离 ASGI 服务和 MockTransport 检查临时分组幂等、重启恢复、请求方向和渠道库不变。admission-queue-browser 验证报告编号链接。

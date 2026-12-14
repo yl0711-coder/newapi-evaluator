@@ -47,6 +47,7 @@ def _validate(suites: Sequence[SuiteSpec]) -> list[SuiteSpec]:
 def admission(python: str, output: Path, *, sha: str | None = None) -> list[SuiteSpec]:
     """Return the registered admission/workbench verification suites."""
     suites = [
+        SuiteSpec("edge-key-browser", ("node", "scripts/edge_key_ui.cjs"), 120, "browser"),
         SuiteSpec("volcengine-admission-inspect", _python(python, "scripts/inspect_volcengine_admission.py"), 60, "inspect"),
         SuiteSpec("volcengine-admission-browser", ("node", "scripts/volcengine_admission_ui.cjs"), 300, "browser"),
         SuiteSpec("feishu-channels-inspect", _python(python, "scripts/inspect_feishu_channels.py"), 60, "inspect"),
