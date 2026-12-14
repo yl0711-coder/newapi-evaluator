@@ -336,7 +336,7 @@ class MockStream(httpx.AsyncByteStream):
         await asyncio.sleep(0.01)
         yield b'data: {"choices":[{"delta":{"content":"O"}}]}\n\n'
         await asyncio.sleep(0.01)
-        yield b'data: {"choices":[{"delta":{"content":"K"}}]}\n\n'
+        yield b'data: {"choices":[{"delta":{"content":"K"},"finish_reason":"stop"}]}\n\n'
         yield b'data: {"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":12,"total_tokens":112}}\n\ndata: [DONE]\n\n'
 
 
@@ -669,7 +669,10 @@ class StreamingMeasurementTests(unittest.IsolatedAsyncioTestCase):
             ([{"type": "content_block_delta", "delta": {"text": "different"}}, final],
              "protocol_error", "different", "THINK"),
             ([{"type": "ping"}, {"type": "content_block_delta", "delta": {"text": "FINAL"}},
-              {"type": "ping"}, {"type": "message_stop"}], "completed", "FINAL", ""),
+              {"type": "ping"}, {"type": "message_stop"}], "incomplete_stream", "FINAL", ""),
+            ([{"type": "ping"}, {"type": "content_block_delta", "delta": {"text": "FINAL"}},
+              {"type": "ping"}, {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+              {"type": "message_stop"}], "completed", "FINAL", ""),
         ]
         for records, status, answer, reasoning in cases:
             with self.subTest(status=status, records=records):
@@ -830,7 +833,7 @@ class FrontendSafetyTests(unittest.TestCase):
         self.assertIn('id="report-history"', html)
         self.assertIn('<details class="panel report-history-panel"', html)
         self.assertLess(html.index('id="results"'), html.index('id="report-history-panel"'))
-        self.assertIn("最近 30 条", html)
+        self.assertIn("最近 100 条", html)
         self.assertIn("./api/reports", source)
         self.assertNotIn("localStorage", source)
         self.assertNotIn("sessionStorage", source)

@@ -264,6 +264,7 @@ class AdmissionQueueTests(unittest.IsolatedAsyncioTestCase):
         listed = self.manager.list()
         self.assertEqual([row["id"] for row in listed], [row["id"] for row in jobs])
         self.assertEqual([row["queue_position"] for row in listed], list(range(1, 106)))
+        self.assertEqual(listed[-1], self.manager.public(jobs[-1]["id"], include_report=False))
 
     async def test_report_retention_never_removes_active_queue_snapshot(self):
         await self.manager.stop()
@@ -271,9 +272,15 @@ class AdmissionQueueTests(unittest.IsolatedAsyncioTestCase):
         report = {**job["report"], "status": "completed"}
         with patch.object(storage, "DB_PATH", self.path):
             storage.close()
-            for _ in range(31):
-                storage.save_report(report)
-            self.assertEqual(len(storage.list_reports()), 30)
+            ids = [storage.save_report(report)["id"] for _ in range(100)]
+            self.assertEqual([row["id"] for row in (await api.reports())["reports"]], ids[::-1])
+            self.assertIsNotNone(storage.get_report(ids[0]))
+            ids.append(storage.save_report(report)["id"])
+            storage.close()
+            self.assertEqual([row["id"] for row in storage.list_reports(200)], ids[:0:-1])
+            self.assertIsNone(storage.get_report(ids[0]))
+            self.assertEqual((await api.report_detail(ids[1]))["id"], ids[1])
+            self.assertEqual((await api.report_detail(ids[-1]))["id"], ids[-1])
             active = self.manager.public(job["id"])
             self.assertEqual(active["state"], "queued")
             self.assertEqual(len(active["report"]["questions"]), 6)

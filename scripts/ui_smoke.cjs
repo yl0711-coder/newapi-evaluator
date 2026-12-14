@@ -72,9 +72,12 @@ const upstream = http.createServer(async (req, res) => {
 Promise.race([fixtureFailure,(async () => {
   await new Promise(resolve => upstream.listen(0,'127.0.0.1',resolve));
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
-  const appPort = Number(process.env.UI_TEST_PORT || 18090), base = `http://127.0.0.1:${appPort}`;
+  // Avoid colliding with an existing local Eval instance. Keep explicit port
+  // overrides strict so that a busy port still fails before any client request.
+  const requestedPort = Number(process.env.UI_TEST_PORT || 0);
   const portCheck = net.createServer();
-  await new Promise((resolve,reject)=>{portCheck.once('error',reject);portCheck.listen(appPort,'127.0.0.1',resolve);});
+  await new Promise((resolve,reject)=>{portCheck.once('error',reject);portCheck.listen(requestedPort,'127.0.0.1',resolve);});
+  const appPort = portCheck.address().port, base = `http://127.0.0.1:${appPort}`;
   await new Promise(resolve=>portCheck.close(resolve));
   const appEnv = Object.fromEntries(['PATH','HOME','LANG','LC_ALL','SYSTEMROOT'].filter(name=>process.env[name]).map(name=>[name,process.env[name]]));
   Object.assign(appEnv,{TMPDIR:data,PYTHONDONTWRITEBYTECODE:'1',PLATFORM_DATA_DIR:data,RELAY_LAB_DATA_DIR:path.join(data,'relay-lab'),
@@ -159,6 +162,7 @@ Promise.race([fixtureFailure,(async () => {
   assert.ok((await page.locator('#summary-cards .summary-card').filter({hasText:'缓存命中率'}).textContent()).includes('候选 40.0% · 参照 40.0%'));
   const cacheSummary = await page.locator('#summary-cards .summary-card').filter({hasText:'缓存命中率'}).textContent();
   assert.ok(cacheSummary.includes('请求复用：候选 100.0% · 参照 100.0%'));
+  assert.ok(cacheSummary.includes('计入/观测：候选 6/6 · 参照 6/6'));
   assert.ok(cacheSummary.includes('写入占比：候选 未提供 · 参照 未提供'));
   assert.equal(await page.locator('#pair-summary tr').count(),6);
   assert.equal(await page.locator('#results .evidence-card').count(),12);
@@ -184,6 +188,7 @@ Promise.race([fixtureFailure,(async () => {
   assert.ok(!ordinary.includes('Test answer 391')); assert.ok(!ordinary.includes(upstreamUrl));
   assert.ok(ordinary.includes('缓存命中率')); assert.ok(ordinary.includes('候选 40.0% · 参照 40.0%'));
   assert.ok(ordinary.includes('请求复用：候选 100.0% · 参照 100.0%'));
+  assert.ok(ordinary.includes('计入/观测：候选 6/6 · 参照 6/6'));
   assert.ok(ordinary.includes('写入占比：候选 未提供 · 参照 未提供'));
   await page.screenshot({path:path.join(data,'admission-desktop.png'),fullPage:true});
   await page.goto(base+'/reasoning/'); await page.locator('#channel_id').selectOption(String(channelId)); await page.locator('#model').fill('demo-model');

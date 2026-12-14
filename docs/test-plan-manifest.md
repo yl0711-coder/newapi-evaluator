@@ -12,7 +12,7 @@
 
 `integrity` 登记 `channel-monitor-inspect`（60秒）与 `channel-monitor-browser`（180秒），`tests.test_channel_monitor` 进入 Python 非零收集门禁。检查半小时、五次机会及退避、质量2/3轮独立计数、故障与质量统一四条保护、延迟单次连通性复测、本轮完整飞书白名单恢复和先确认补位、多渠道故障持久熔断与全集复验解除，以及管理回读、人工状态、未知请求、确认API和精确目标审计；管理及模型端均使用合成回环服务，飞书只替换外部读取传输。功能与接口见 [渠道自动启停](newapi-channel-monitor.md)。
 
-`integrity` 登记每日报告的 `daily-checks-inspect`（60秒）与 `daily-checks-browser`（180秒），`tests.test_daily_checks` 进入 Python 必需模块门禁。开发31组、独立32组；原报告和消费者回归仍全部执行。每日浏览器使用自有回环模型服务与合成飞书传输，不读真实渠道或发送外部通知。
+`integrity` 登记每日报告的 `daily-checks-inspect`（60秒）与 `daily-checks-browser`（180秒），`tests.test_daily_checks` 进入 Python 必需模块门禁。开发32组、独立33组；原报告和消费者回归仍全部执行。每日浏览器使用自有回环模型服务与合成飞书传输，不读真实渠道或发送外部通知。
 
 `admission` 及 `integrity` 登记火山单次验收的 `volcengine-admission-inspect`（60秒）与 `volcengine-admission-browser`（300秒），并要求非零收集 `tests.test_volcengine_admission`。只读检查输出固定11型号、规格和价格合同，零凭据/数据库/网络；浏览器使用隔离服务与合成传输，验证单次生成、媒体/报告、停止和只读恢复，不调用真实方舟接口。
 
@@ -28,7 +28,7 @@ python -B scripts/inspect_test_plan.py workflow-control-plane
 python -B scripts/inspect_test_plan.py integrity
 ```
 
-`admission` 或 `diagnosis` 计划追加候选完整 SHA，会显示额外的 `legacy-acceptance` 组；`image-quality` 与 `workflow-control-plane` 不追加该组：
+`admission`、`integrity` 或 `diagnosis` 计划追加候选完整 SHA，会显示额外的 `legacy-acceptance` 组；`image-quality` 与 `workflow-control-plane` 不追加该组：
 
 ```bash
 python -B scripts/inspect_test_plan.py admission --sha <40位完整SHA>
@@ -80,3 +80,9 @@ Python 环境来自当前候选的 `requirements.txt`；专项门禁还需要 No
 两个浏览器组只使用隔离工作台、合成签名调用方和回环 Mock；清单登记与本地通过都不证明真实 Monitor 联调、生产命中或容量。专项门禁不能代替工作台全量清单、最终 SHA 的独立验收与适用容器检查。
 
 `admission` 和 `integrity` 包含 `edge-key-browser`（120 秒）。使用隔离浏览器配置、合成上游页面和临时 Registry 检查上游原生生成密钥、名称无随机后缀、同名跳过、创建期间零 Eval 请求、临时准入占位与双端选择、断线恢复与取消、手动勾选部分分组同步、冲突停止和已有密钥保护。测试副本将目标替换为 .invalid，赋予两个模拟站点权限以替代操作工具栏。未验证真实站点、工具栏授权或线上写入。tests.test_ai_api 使用隔离 ASGI 服务和 MockTransport 检查临时分组幂等、重启恢复、请求方向和渠道库不变。admission-queue-browser 验证报告编号链接。
+
+macOS 隔离测试建议在仓外安装与 Playwright 匹配的浏览器并设置 `PLAYWRIGHT_BROWSERS_PATH`。扩展需要完整版 Chromium，火山样片播放需要支持 H.264 的浏览器，可用 Playwright 安装的 Chrome for Testing（`PLAYWRIGHT_CHANNEL=chromium`）。其他页面可使用配套的 Chromium Headless Shell。避免启动日常使用的 Edge，若出现钥匙串提示，取消并核对测试环境，无需重置钥匙串。工作台浏览器检查默认选用本机空闲端口，显式设置 `UI_TEST_PORT` 时占用仍报错退出。
+
+## 准入请求与报告回归
+
+`workbench-python` 对普通准入、批量与临时准入统一检查。必需模块增加 `tests.test_cache_acceptance`、`tests.test_admission_responses`、`tests.test_admission_regressions` 和 `tests.test_stability_responses`。覆盖流式结束、提前用量、重复及冲突终态、缺失与显式零、跨轮身份、固定前缀、缓存分母和稳定性共用解析。队列与 AI 接口测试验证整批停止后的重启、幂等恢复、39 条参照并发和 100 份滚动保留。第 101 份只淘汰最早的终态报告，活跃任务可继续。扩展浏览器检查另含相似编辑表单拒绝、已知批次断线只读恢复和已移除报告提示。

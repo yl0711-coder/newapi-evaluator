@@ -2,10 +2,11 @@
 
 适用规则 `docs/ai-rules` v1.0。本功能属于工作台定时、准入及完整性模块，不改 `relay_lab` 共享引擎；实验室五模式继续纳入既有 E2E 和独立 legacy acceptance。环境、数据、日志、截图和证据使用仓外新目录，不加载业务 `.env`、渠道库、凭据或通知设置。上游源码核对不替代产品测试。
 
-统一入口：`python -B scripts/verify_integrity.py --output <新外置目录>`。独立验收在干净 detached 候选提交增加 `--sha <40位SHA>`，使用独立环境与新数据。`PLAYWRIGHT_MODULE`、`PLAYWRIGHT_BROWSERS_PATH`、`EVAL_TEST_ARTIFACT_ROOT` 和 `TMPDIR` 显式指向仓外；执行器设置 `PYTHON_EXECUTABLE`。执行器保留收集数、退出码、前后源码指纹及首次失败，实施逐组时限和总预算，失败优先汇总。开发31组、3000秒；独立32组、4200秒。输入 Token 与服务器准入队列的合同见 [功能和接口](token-usage-queue.md)，四批报告见 [每日检测合同](../features/daily_checks/README.md)，火山单次验收见 [专项清单](volcengine-admission-testing.md)。
+统一入口：`python -B scripts/verify_integrity.py --output <新外置目录>`。独立验收在干净 detached 候选提交增加 `--sha <40位SHA>`，使用独立环境与新数据。`PLAYWRIGHT_MODULE`、`PLAYWRIGHT_BROWSERS_PATH`、`EVAL_TEST_ARTIFACT_ROOT` 和 `TMPDIR` 显式指向仓外；执行器设置 `PYTHON_EXECUTABLE`。执行器保留收集数、退出码、前后源码指纹及首次失败，实施逐组时限和总预算，失败优先汇总。开发32组、3000秒，独立33组、4200秒。输入 Token 与服务器准入队列的合同见 [功能和接口](token-usage-queue.md)，四批报告见 [每日检测合同](../features/daily_checks/README.md)，火山单次验收见 [专项清单](volcengine-admission-testing.md)。
 
 | suite_id | 入口 | 验证与时限 |
 | --- | --- | --- |
+| edge-key-browser | `scripts/edge_key_ui.cjs` | 扩展只新建、临时准入与手动同步，合成站点和独立浏览器配置，120 秒 |
 | channel-monitor-inspect / channel-monitor-browser | `python -m features.channel_monitor inspect-config` / `scripts/channel_monitor_ui.cjs` | 半小时与五次机会规则零发送检查；精确映射、三项启用确认、答错偏离两轮及答对偏离三轮停用、飞书白名单恢复、故障与质量统一四条保护、延迟复测、持久熔断及暂停确认解除、人工锁定、动作依据及390/900/1440布局；60/180秒 |
 | volcengine-admission-inspect / volcengine-admission-browser | `scripts/inspect_volcengine_admission.py` / `scripts/volcengine_admission_ui.cjs` | 11 型号及默认6款、价格与规格、一次提交、样片/报告、确认及只读恢复、390/900/1440布局；60/300秒 |
 | daily-checks-inspect / daily-checks-browser | `scripts/inspect_daily_checks.py` / `scripts/daily_checks_ui.cjs` | 四时段零发送检查，单来源模型获取、公共登记/手填/重复/失败保留、九类入口复用、新ID实际每日请求、配置确认、报告、飞书分片、导出及窄屏；60/180秒 |

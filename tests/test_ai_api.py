@@ -175,6 +175,13 @@ class AITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["counts"], {"succeeded": 2})
         self.assertEqual(Counter(host for host,_ in self.sent), {"c0.example":24,"c1.example":12,"c2.example":12})
         self.assertEqual(sum(self.manager.public(item["task_id"])["report_removed"] for item in state["items"]), 1)
+        self.assertEqual(sum(item["report_removed"] for item in state["items"]), 1)
+        listed = self.manager.list()
+        self.assertEqual(len(listed), 2)
+        for job in listed:
+            self.assertEqual(job, self.manager.public(job["id"], include_report=False))
+            self.assertNotIn("report", job)
+            self.assertNotIn("request_contract", json.dumps(job))
         for item in state["items"]:
             self.assertEqual(item["metrics"]["ok"], 6)
             self.assertEqual(item["metrics"]["reference"]["ok"], 6)
@@ -192,6 +199,73 @@ class AITests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.json()["done"])
         self.assertEqual((await self.client.get(await self.submit())).json()["counts"], {"rejected": 3})
         self.assertFalse(self.sent)
+
+    async def test_batch_counts_only_complete_answers_and_cache_samples(self):
+        def frame(value):
+            return ("data: " + json.dumps(value) + "\n\n").encode()
+        text = frame({"choices": [{"delta": {"content": "synthetic"}}]})
+        stop = frame({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        done = b"data: [DONE]\n\n"
+        def usage(n):
+            return frame({"choices": [], "usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": n}}})
+        cases = iter([text + stop + usage(0) + done, text + usage(5), text + stop + done,
+                      text + stop + usage(11) + done, text + stop + usage(2) + usage(8) + done,
+                      text + stop + usage(5) + done])
+        self.manager.transport = httpx.MockTransport(lambda request: httpx.Response(200, content=next(cases)))
+        self.body.update(channel_ids=self.ids[:1])
+        url = await self.submit()
+        async with asyncio.timeout(5):
+            while not (state := (await self.client.get(url)).json())["done"]:
+                await asyncio.sleep(.02)
+        item = state["items"][0]
+        self.assertEqual(item["state"], "succeeded")
+        self.assertEqual(item["metrics"]["ok"], 5)
+        self.assertEqual(item["metrics"]["questions"][1]["status"], "incomplete_stream")
+        job = self.manager.public(item["task_id"])
+        cache = job["report"]["summary"]["cache"]["candidate"]
+        self.assertEqual((cache["reported_requests"], cache["observed_requests"]), (2, 6))
+        self.assertEqual((cache["rate"], cache["request_hit_rate"]), (.25, .5))
+        self.assertEqual(job["report"]["measurements"][4]["cache_hit_input_tokens"], 8)
+        self.assertTrue(job["report"]["measurements"][4]["cache_usage_conflict"])
+
+    async def test_cancel_intent_survives_exit_before_individual_workers_stop(self):
+        self.body.update(concurrency=1)
+        url = await self.submit()
+        await self.wait_sent(1)
+        self.manager.store.seal_batch(url.split("/")[-1])
+        # Crash boundary after recording the batch cancellation, before draining workers.
+        await self.manager.stop()
+        await self.manager.start()
+        state = (await self.client.get(url)).json()
+        self.assertEqual(state["counts"], {"cancelled": 3})
+        self.assertTrue(state["done"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(state["items"][0]["metrics"]["questions"][0]["status"], "unknown")
+        self.assertEqual((await self.client.post(url + "/cancel")).json(), state)
+
+    async def test_retry_after_a_lower_server_limit_reads_existing_batch(self):
+        url = await self.submit()
+        await self.wait_sent(2)
+        self.manager.batch_limit = 1
+        self.assertEqual(await self.submit(), url)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual((await self.client.post("admission/batches", json={**self.body, "rounds": 2})).status_code, 409)
+
+    async def test_retry_before_snapshot_recovers_only_never_sent_batch_item(self):
+        self.body.update(channel_ids=self.ids[:1])
+        with patch.object(self.manager.store, "create", side_effect=RuntimeError("simulated exit")):
+            with self.assertRaises(RuntimeError):
+                await ai_api.submit_batch(ai_api.Batch(**self.body))
+        await self.manager.stop()
+        await self.manager.start()
+        self.assertEqual(self.sent, [])
+        self.gate.set()
+        url = await self.submit()
+        async with asyncio.timeout(5):
+            while not (state := (await self.client.get(url)).json())["done"]:
+                await asyncio.sleep(.02)
+        self.assertEqual(state["counts"], {"succeeded": 1})
+        self.assertEqual(len(self.sent), 6)
 
     async def test_ordinary_fifo_independent(self):
         data = dict(channel_id=self.ids[0], reference_channel_id=self.ids[1], model="synthetic-new",
@@ -230,6 +304,7 @@ class AITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(item["metrics"]["ok"], 6)
             job = self.manager.public(item["task_id"])
             self.assertEqual(job["single_side"], "reference")
+            self.assertEqual(item["report_removed"], job["report_removed"])
             if job["report_removed"]:
                 continue
             retained += 1
@@ -238,7 +313,16 @@ class AITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({m["side"] for m in report["responses"]}, {"reference"})
             self.assertEqual(report["summary"]["evidence"]["reference_ok"], 6)
             self.assertEqual({m["candidate_status"] for m in report["pairs"]}, {"not_requested"})
-        self.assertEqual(retained,30)
+        self.assertEqual(retained,39)
+        with patch.object(api.storage, "DB_PATH", self.manager.store.path):
+            api.storage.close()
+            try:
+                for item in state["items"]:
+                    detail = await api.report_detail(item["report_id"])
+                    self.assertEqual(detail["reference"]["channel_id"], item["channel_id"])
+                    self.assertEqual(detail["summary"]["evidence"]["reference_ok"], 6)
+            finally:
+                api.storage.close()
 
     async def test_reference_only_restart_revalidates_online(self):
         channel = self.registry.save({"base_url":"https://online.example/v1", "api_key":"synthetic-online",
@@ -305,6 +389,15 @@ class AITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({h for h,_ in self.sent},{"upstream.example","c0.example"})
         url = "admission/batches/" + response.json()["batch_id"]
         self.assertEqual((await self.client.post(url+"/cancel")).json()["counts"],{"cancelled":2})
+        before = len(self.sent)
+        channel = self.registry.get(self.ids[0])
+        self.registry.save({**channel, "enabled": False}, channel["id"], channel["version"])
+        retry = await self.client.post("admission/temporary", json=body)
+        self.assertEqual(retry.status_code, 202)
+        self.assertEqual(retry.json()["counts"], {"cancelled":2})
+        self.assertEqual(len(self.sent), before)
+        changed = await self.client.post("admission/temporary", json={**body, "rounds": 2})
+        self.assertEqual(changed.status_code, 409)
 
     async def test_temporary_restart_requires_original_credentials(self):
         body = self.temporary_body()

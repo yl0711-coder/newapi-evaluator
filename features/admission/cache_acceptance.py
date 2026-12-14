@@ -6,8 +6,11 @@ stream as a zero cache hit.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
+
+from .evidence import cache_usage, response_identity, response_output, successful_evidence, valid_cache_counts
 
 
 MODES = {"quick", "formal", "fixed_account"}
@@ -27,7 +30,8 @@ class UsageSample:
 
     @property
     def valid(self) -> bool:
-        return self.status == TERMINAL_OK and self.usage_status == "reported" and self.input_tokens is not None
+        return (self.status == TERMINAL_OK and self.usage_status == "reported"
+                and valid_cache_counts(self.input_tokens, self.cached_tokens, self.cache_write_tokens))
 
     @property
     def abnormal_zero(self) -> bool:
@@ -35,57 +39,74 @@ class UsageSample:
 
 
 def parse_completed_event(event: dict[str, Any], turn_index: int, kind: str) -> UsageSample:
-    """Parse one final ``response.completed`` event without clamping values."""
-    if not isinstance(event, dict) or (event.get("type") != "response.completed" and not isinstance(event.get("cache_metrics"), dict)):
-        return UsageSample(turn_index, kind, "incomplete", None, None, None, "missing", "missing_terminal")
-    response = event.get("response")
+    """Reconcile the native event and optional projection before accepting any counts."""
+    def reject(reason: str, state: str = "invalid") -> UsageSample:
+        return UsageSample(turn_index, kind, "incomplete", None, None, None, state, reason)
+
+    if not isinstance(event, dict):
+        return reject("missing_terminal", "not_reported")
     projected = event.get("cache_metrics")
-    if isinstance(response, dict) and isinstance(projected, dict) and (
-        event.get("response_status", event.get("finish_reason")) == TERMINAL_OK
-        and response.get("status") not in (None, TERMINAL_OK)
-    ):
-        return UsageSample(turn_index, kind, "incomplete", None, None, None, "invalid", "conflicting_terminal")
-    if isinstance(projected, dict) and event.get("response_status", event.get("finish_reason")) == TERMINAL_OK:
-        total = projected.get("input_tokens")
-        cached = projected.get("cache_hit_input_tokens")
-        if type(total) is int and total > 0 and type(cached) is int and 0 <= cached <= total:
-            return UsageSample(turn_index, kind, TERMINAL_OK, total, cached,
-                               _nonnegative_int(projected.get("cache_write_input_tokens")), "reported")
-        if type(total) is int and total > 0 and projected.get("cache_status") == "unavailable":
-            return UsageSample(turn_index, kind, TERMINAL_OK, total, None, None, "missing", "missing_cached_tokens")
-    if not isinstance(response, dict):
-        return UsageSample(turn_index, kind, "incomplete", None, None, None, "missing", "invalid_response")
-    status = response.get("status")
-    if status != TERMINAL_OK:
-        return UsageSample(turn_index, kind, str(status or "failed"), None, None, None, "unavailable", "non_completed")
-    # Accept both the native terminal event and the redacted event projection
-    # emitted by Eval's existing Responses parser.
-    if isinstance(projected, dict) and (event.get("finish_reason") == TERMINAL_OK or event.get("response_status") == TERMINAL_OK):
-        total = projected.get("input_tokens")
-        cached = projected.get("cache_hit_input_tokens")
-        if type(total) is int and total > 0 and type(cached) is int and 0 <= cached <= total:
-            return UsageSample(turn_index, kind, TERMINAL_OK, total, cached,
-                               _nonnegative_int(projected.get("cache_write_input_tokens")), "reported")
-        if type(total) is int and total > 0 and projected.get("cache_status") == "unavailable":
-            return UsageSample(turn_index, kind, TERMINAL_OK, total, None, None, "missing", "missing_cached_tokens")
-    usage = response.get("usage")
-    if not isinstance(usage, dict):
-        return UsageSample(turn_index, kind, status, None, None, None, "missing", "missing_usage")
-    total = usage.get("input_tokens")
-    details = usage.get("input_tokens_details")
-    cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    written = usage.get("input_tokens_details", {}).get("cache_write_tokens") if isinstance(usage.get("input_tokens_details"), dict) else None
-    if type(total) is not int or total <= 0:
-        return UsageSample(turn_index, kind, status, None, None, _nonnegative_int(written), "invalid", "invalid_input_tokens")
-    if cached is None:
-        return UsageSample(turn_index, kind, status, total, None, _nonnegative_int(written), "missing", "missing_cached_tokens")
-    if type(cached) is not int or cached < 0 or cached > total:
-        return UsageSample(turn_index, kind, status, total, None, _nonnegative_int(written), "invalid", "invalid_cached_tokens")
-    return UsageSample(turn_index, kind, status, total, cached, _nonnegative_int(written), "reported")
+    response = event.get("response")
+    if any(field in event and event[field] != "response.completed" for field in ("type", "wire_type")):
+        return reject("conflicting_terminal" if projected is not None else "missing_terminal")
+    if not successful_evidence(event) or response_identity(event) is None:
+        return reject("conflicting_terminal")
+    for field in ("response_status", "finish_reason"):
+        if field in event and event[field] != TERMINAL_OK:
+            return reject("conflicting_terminal")
+    native = "response" in event
+    if native:
+        if (event.get("type") != "response.completed" or not isinstance(response, dict)
+                or response.get("status") != TERMINAL_OK or response.get("error")
+                or response.get("incomplete_details") is not None):
+            return reject("conflicting_terminal")
+        try:
+            answer, refused = response_output(response)
+        except ValueError:
+            return reject("invalid_output")
+        if refused or (answer is not None and not answer.strip()):
+            return reject("unusable_output")
+        usage = response.get("usage")
+        metrics = cache_usage(usage, "responses")
+        details = usage.get("input_tokens_details") if isinstance(usage, dict) else None
+        write = details.get("cache_write_tokens") if isinstance(details, dict) else None
+    elif (isinstance(projected, dict) and
+          (event.get("response_status") == TERMINAL_OK or event.get("finish_reason") == TERMINAL_OK)):
+        metrics = projected
+        write = projected.get("cache_write_input_tokens")
+    else:
+        return reject("missing_terminal", "not_reported")
+
+    total, hit = metrics.get("input_tokens"), metrics.get("cache_hit_input_tokens")
+    status = metrics.get("cache_status")
+    if projected is not None:
+        if not isinstance(projected, dict):
+            return reject("invalid_projection")
+        if native and (projected.get("cache_status") != status or
+                       not _same_json([total, hit], [projected.get("input_tokens"), projected.get("cache_hit_input_tokens")])
+                       or ("cache_write_input_tokens" in projected and not _same_json(write, projected["cache_write_input_tokens"]))):
+            return reject("conflicting_usage")
+    expected = {"input_tokens": total, "cache_hit_input_tokens": hit, "cache_status": status,
+                "cache_total_input_tokens": total, "cache_write_input_tokens": write,
+                "cache_request_hit": hit > 0 if type(hit) is int else None}
+    for source in (event, projected):
+        if source is not None and any(key in source and not _same_json(value, source[key])
+                                      for key, value in expected.items()):
+            return reject("conflicting_usage")
+    if status in ("not_reported", "unavailable") and hit is None:
+        return UsageSample(turn_index, kind, TERMINAL_OK, total if type(total) is int and total > 0 else None,
+                           None, None, status, "missing_usage" if status == "not_reported" else "missing_cached_tokens")
+    if status != "reported" or not valid_cache_counts(total, hit, write):
+        return reject("invalid_usage")
+    return UsageSample(turn_index, kind, TERMINAL_OK, total, hit, write, "reported")
 
 
-def _nonnegative_int(value: Any) -> int | None:
-    return value if type(value) is int and value >= 0 else None
+def _same_json(left: Any, right: Any) -> bool:
+    # Preserve object order and JSON types. Python equality conflates 0, False and 0.0.
+    try:
+        return json.dumps(left, allow_nan=False) == json.dumps(right, allow_nan=False)
+    except (ValueError, TypeError):
+        return False
 
 
 def validate_prefix(previous_input: list[Any], current_input: list[Any], *, fixed_fingerprint: str, previous_fingerprint: str) -> tuple[bool, str | None]:
@@ -93,9 +114,9 @@ def validate_prefix(previous_input: list[Any], current_input: list[Any], *, fixe
         return False, "input_prefix_invalid"
     if not isinstance(fixed_fingerprint, str) or not isinstance(previous_fingerprint, str):
         return False, "fixed_configuration_invalid"
-    if current_input[: len(previous_input)] != previous_input:
+    if not _same_json(current_input[: len(previous_input)], previous_input):
         return False, "input_prefix_mismatch"
-    if fixed_fingerprint != previous_fingerprint:
+    if not fixed_fingerprint.strip() or fixed_fingerprint != previous_fingerprint:
         return False, "fixed_configuration_changed"
     return True, None
 
@@ -142,6 +163,8 @@ def linked_prefixes(evidence, sessions_by_side):
     """Require one linked continuation per turn, not one assertion per session."""
     items = {}
     for row in evidence:
+        if not isinstance(row, dict):
+            return False
         key = (row.get("side"), row.get("session_index"), row.get("turn_index"))
         if not isinstance(key[0], str) or any(type(value) is not int for value in key[1:]) or key in items:
             return False
@@ -151,25 +174,31 @@ def linked_prefixes(evidence, sessions_by_side):
         for i, session in enumerate(sessions):
             prior_id, prior_input = None, None
             session_id = session[0].get("session_id") if session else None
-            if not isinstance(session_id, str) or not session_id or session_id in session_ids:
+            if not isinstance(session_id, str) or not session_id.strip() or session_id in session_ids:
                 return False
             session_ids.add(session_id)
             for j, event in enumerate(session):
                 response = event.get("response")
-                response_id = (response.get("id") if isinstance(response, dict) else None) or event.get("response_id")
-                if not isinstance(response_id, str) or not response_id or response_id in event_ids or event.get("session_id") != session_id:
+                response_id = response_identity(event)
+                if not response_id or response_id in event_ids or event.get("session_id") != session_id:
                     return False
+                if any(field in event and not _same_json(event[field], expected)
+                       for field, expected in (("side", side), ("session_index", i), ("turn_index", j))):
+                    return False
+                for source in (event, response):
+                    if (isinstance(source, dict) and source.get("previous_response_id") is not None
+                            and source["previous_response_id"] != prior_id):
+                        return False
                 event_ids.add(response_id)
                 if j:
                     row = items.pop((side, i, j), None)
-                    if row is None or row.get("response_id") != response_id or row.get("previous_response_id") != prior_id:
+                    if (row is None or row.get("response_id") != response_id or row.get("previous_response_id") != prior_id
+                            or row.get("session_id", session_id) != session_id):
                         return False
                     previous, current = row.get("previous_input"), row.get("current_input")
-                    if not previous or (prior_input is not None and previous != prior_input):
+                    if not previous or (prior_input is not None and not _same_json(previous, prior_input)):
                         return False
                     if not validate_session_prefixes([row], 1) or len(current) <= len(previous):
-                        return False
-                    if not row["fixed_fingerprint"]:
                         return False
                     configurations.add(row["fixed_fingerprint"])
                     prior_input = current
@@ -200,7 +229,7 @@ def evaluate_sessions(mode: str, candidate_sessions: list[list[dict[str, Any]]],
     shape_complete = shape_ok and ref_shape_ok
     prefix_ok = prefix_ok and shape_complete and bool(prefix_evidence) and linked_prefixes(
         prefix_evidence, {"candidate": candidate_sessions, "reference": reference_sessions})
-    complete = shape_complete and all(sample.valid for sample in candidate + reference)
+    complete = shape_complete and prefix_ok and all(sample.valid for sample in candidate + reference)
     result = conclude(mode=mode, candidate=candidate, reference_ok=usable_reference, complete=complete, prefix_ok=prefix_ok)
     result.update(candidate_sessions=len(candidate_sessions), reference_sessions=len(reference_sessions),
                   candidate_samples=len(candidate), reference_samples=[s.__dict__ for s in reference],
@@ -231,6 +260,8 @@ def conclude(*, mode: str, candidate: list[UsageSample], reference_ok: bool, com
         label = "普通档通过"
     else:
         label = "对应档位未通过"
+    plan = build_plan(mode)
     return {"mode": mode, "label": label, "continuation_rate": rate, "valid_continuations": len(valid),
-            "planned_continuations": len(continuation), "abnormal_zero_hits": zero,
+            "admitted_continuation_rate": rate if enough else None, "observed_continuations": len(continuation),
+            "planned_continuations": plan["candidate_requests"] - plan["candidate_sessions"], "abnormal_zero_hits": zero,
             "session_rates": session_rates, "reference_ok": reference_ok, "complete": complete, "prefix_ok": prefix_ok}

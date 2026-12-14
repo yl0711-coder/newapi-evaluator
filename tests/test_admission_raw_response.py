@@ -91,6 +91,75 @@ class FixtureStream(httpx.AsyncByteStream):
 
 
 class RawResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_requires_answer_and_consistent_end_before_counting_usage(self):
+        from features.admission.reporting import build_cache_summary
+
+        text = sse({"choices": [{"delta": {"content": "synthetic"}}]})
+        stop = sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        done = b"data: [DONE]\n\n"
+        usage = sse({"choices": [], "usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 5}}})
+        for body, expected in (
+            (text + stop + usage + done, "completed"),
+            (text + usage, "incomplete_stream"),
+            (text + usage + done, "incomplete_stream"),
+            (text + stop + usage, "incomplete_stream"),
+            (text + stop + text + usage + done, "protocol_error"),
+            (text + stop + done + usage, "protocol_error"),
+            (text + stop + usage + done + done, "protocol_error"),
+            (text + stop + stop + usage + done, "protocol_error"),
+            (text + sse({"choices": [{"delta": {}, "finish_reason": "content_filter"}]}) + usage + done, "refused"),
+            (text + sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}) + usage + done, "protocol_error"),
+            (text + sse({"choices": [{"delta": {"refusal": "synthetic"}}]}) + stop + usage + done, "refused"),
+            (sse({"choices": [{"delta": {"reasoning_content": "synthetic"}}]}) + stop + usage + done, "empty"),
+            (sse({"choices": [{"delta": {"content": "   "}}]}) + stop + usage + done, "empty"),
+        ):
+            with self.subTest(expected=expected, size=len(body)):
+                row, events = await self.measure(body)
+                self.assertEqual(raw_text(events)[0], body.decode())
+                self.assertEqual(row["status"], expected)
+                self.assertEqual(row["ok"], expected == "completed")
+                self.assertEqual(row["cache_hit_rate"], .5)
+                summary = build_cache_summary({"measurements": [dict(row, round=1, round_role="evaluated")]})["candidate"]
+                self.assertEqual(summary["reported_requests"], int(row["ok"]))
+                self.assertEqual(summary["rate"], .5 if row["ok"] else None)
+
+    async def test_redirect_is_never_an_answer(self):
+        body = sse({"choices": [{"delta": {"content": "synthetic"}, "finish_reason": "stop"}]}) + b"data: [DONE]\n\n"
+        for protocol in ("openai", "anthropic", "responses", "gemini"):
+            result, events = await self.measure(body, protocol=protocol, status=307)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error_category"], "http_307")
+            self.assertEqual(raw_text(events)[0], body.decode())
+            self.assertFalse(any(item["type"] == "chunk" for item in events))
+
+    async def test_responses_delta_alone_is_not_a_chat_or_messages_answer(self):
+        for protocol in ("openai", "anthropic"):
+            result, _ = await self.measure(sse({"type": "response.output_text.delta", "delta": "partial"}),
+                                           protocol=protocol)
+            self.assertEqual(result["status"], "protocol_error")
+            self.assertFalse(result["ok"])
+
+    async def test_messages_stop_event_and_stop_reason_are_distinct(self):
+        text = sse(text_delta("anthropic", "content", "synthetic"))
+        reason = sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+        stop = sse({"type": "message_stop"})
+        for body, expected in ((text + reason + stop, "completed"), (text + stop, "incomplete_stream"),
+                               (text + reason, "incomplete_stream"), (text + reason + stop + text, "protocol_error"),
+                               (text + reason + stop + stop, "protocol_error"),
+                               (text + reason.replace(b"end_turn", b"tool_use") + stop, "protocol_error")):
+            row, _ = await self.measure(body, protocol="anthropic")
+            self.assertEqual(row["status"], expected)
+
+    async def test_snapshot_cannot_override_a_conflicting_end_or_message_id(self):
+        snapshot = sse({"type": "message", "id": "second", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "synthetic"}]})
+        for earlier in ({"type": "message_start", "message": {"id": "first"}},
+                        {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}):
+            with self.subTest(prefix=earlier["type"]):
+                row, _ = await self.measure(sse(earlier) + snapshot, protocol="anthropic")
+                self.assertEqual(row["status"], "protocol_error")
+                self.assertFalse(row["ok"])
+
     async def measure(self, *chunks, protocol="openai", status=200, key="synthetic-key", secrets=()):
         stream = FixtureStream(chunks)
         config = engine.EndpointConfig(base_url="https://synthetic.example/v1", api_key=key,
@@ -428,7 +497,10 @@ class RawResponseTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(protocol=protocol):
                 body = b"id: synthetic-event\nretry: 1000\n" + sse(text_delta(protocol, "content", "synthetic answer"))
                 if protocol == "anthropic":
+                    body += sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
                     body += sse({"type": "message_stop"})
+                else:
+                    body += sse({"choices": [{"delta": {}, "finish_reason": "stop"}]}) + b"data: [DONE]\n\n"
                 result, events = await self.measure(body, protocol=protocol)
                 self.assertTrue(result["ok"])
                 self.assertEqual(raw_text(events), (body.decode(), False))
@@ -704,7 +776,11 @@ class RawResponsePersistenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(row["cache_request_hit"])
             self.assertIsNone(row["cache_write_rate"])
         for side in ("candidate", "reference"):
-            self.assertEqual(final["report"]["summary"]["cache"][side]["rate"], .4)
+            cache = final["report"]["summary"]["cache"][side]
+            self.assertEqual(cache["status"], "excluded")
+            self.assertIsNone(cache["rate"])
+            self.assertEqual(cache["reported_requests"], 0)
+            self.assertEqual(cache["excluded_requests"], len(engine.QUESTIONS))
         finished = [e for e in self.manager.store.events(job["id"], limit=500)["events"] if e["type"] == "side_finished"]
         self.assertEqual(len(finished), len(final["report"]["measurements"]))
         self.assertTrue(all(e["cache_hit_rate"] == .4 for e in finished))
@@ -715,7 +791,9 @@ class RawResponsePersistenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(historical["measurements"], final["report"]["measurements"])
             exported = json.loads(json.dumps(historical))
             for side in ("candidate", "reference"):
-                self.assertEqual(exported["summary"]["cache"][side]["rate"], .4)
+                self.assertIsNone(exported["summary"]["cache"][side]["rate"])
+                self.assertEqual(exported["summary"]["cache"][side]["observed_requests"], len(engine.QUESTIONS))
+            self.assertTrue(all(row["cache_hit_rate"] == .4 for row in exported["measurements"]))
             self.assertEqual(exported["summary"]["cache"], final["report"]["summary"]["cache"])
             self.assert_safe(historical)
             storage.close()

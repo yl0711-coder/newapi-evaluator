@@ -5,6 +5,8 @@ from collections import Counter
 from statistics import median
 from typing import Any
 
+from features.admission.evidence import successful_evidence, valid_cache_counts
+
 
 SIDES = ("candidate", "reference")
 IDENTITY_PROBE_IDS = {
@@ -215,29 +217,58 @@ def _identity(endpoint: dict[str, Any], measurements: list[dict[str, Any]]) -> d
     return {"status": status, "label": label, "requested_model": requested, "actual_models": actual}
 
 
-def _cache_side_summary(measurements: list[dict[str, Any]]) -> dict[str, Any]:
+def _cache_sample_matches(item: dict, answers: dict | None) -> bool:
+    """Recheck explicit finish, answer identity and usage evidence on history reads."""
+    hit = item.get("cache_hit_input_tokens")
+    total = item.get("cache_total_input_tokens")
+    write = item.get("cache_write_input_tokens")
+    if not valid_cache_counts(total, hit, write):
+        return False
+    if "cache_request_hit" in item and item["cache_request_hit"] is not (hit > 0):
+        return False
+    if "finish_reason" in item and str(item["finish_reason"]).lower() not in (
+            "completed", "stop", "end_turn", "stop_sequence"):
+        return False
+    basis = item.get("cache_rate_basis")
+    if basis in ("uncached_input_plus_cache_read_and_write", "total_input_tokens_includes_cached_tokens"):
+        raw = item.get("input_tokens")
+        if type(raw) is not int or raw < 0:
+            return False
+        if basis == "uncached_input_plus_cache_read_and_write":
+            if write is None or total != raw + hit + write:
+                return False
+        elif total != raw:
+            return False
+    if answers is None:
+        return True
+    response = answers.get((item["round"], item["question_id"], item["side"]))
+    return bool(response and isinstance(response.get("content"), str) and response["content"].strip()
+                and (not response.get("pair_id") or not item.get("pair_id") or item["pair_id"] == response["pair_id"]))
+
+
+def _cache_side_summary(measurements: list[dict[str, Any]], answers: dict | None) -> dict[str, Any]:
     statuses = Counter(str(item.get("cache_status") or "not_reported") for item in measurements)
+    identities = Counter((item["round"], item["question_id"]) for item in measurements)
     reported = [
         item for item in measurements
         if item.get("cache_status") == "reported"
-        and _number(item.get("cache_hit_input_tokens")) is not None
-        and _number(item.get("cache_total_input_tokens")) is not None
-        and _number(item.get("cache_total_input_tokens")) > 0
+        and item.get("ok") is True and item.get("status") == "completed" and successful_evidence(item)
+        and identities[(item["round"], item["question_id"])] == 1
+        and _cache_sample_matches(item, answers)
     ]
-    hit_tokens = round(sum(_number(item.get("cache_hit_input_tokens")) or 0 for item in reported))
-    total_tokens = round(sum(_number(item.get("cache_total_input_tokens")) or 0 for item in reported))
-    write_tokens = round(sum(_number(item.get("cache_write_input_tokens")) or 0 for item in reported))
+    excluded = statuses["reported"] - len(reported)
+    hit_tokens = sum(item["cache_hit_input_tokens"] for item in reported)
+    total_tokens = sum(item["cache_total_input_tokens"] for item in reported)
+    write_tokens = sum(item.get("cache_write_input_tokens") or 0 for item in reported)
     rate = round(hit_tokens / total_tokens, 6) if total_tokens else None
-    request_hit_count = sum(
-        1 for item in reported
-        if item.get("cache_request_hit") is True
-        or ("cache_request_hit" not in item and (_number(item.get("cache_hit_input_tokens")) or 0) > 0)
-    )
+    request_hit_count = sum(item["cache_hit_input_tokens"] > 0 for item in reported)
     request_hit_rate = round(request_hit_count / len(reported), 6) if reported else None
-    writes_complete = bool(reported) and all(_number(item.get("cache_write_input_tokens")) is not None for item in reported)
+    writes_complete = bool(reported) and all(item.get("cache_write_input_tokens") is not None for item in reported)
     write_rate = round(write_tokens / total_tokens, 6) if total_tokens and writes_complete else None
     if reported:
         status = "reported"
+    elif excluded:
+        status = "excluded"
     elif statuses["invalid"]:
         status = "invalid"
     elif statuses["unavailable"]:
@@ -253,18 +284,33 @@ def _cache_side_summary(measurements: list[dict[str, Any]]) -> dict[str, Any]:
         "write_input_tokens": write_tokens if writes_complete else None,
         "total_input_tokens": total_tokens if reported else None,
         "reported_requests": len(reported),
+        "excluded_requests": excluded,
         "observed_requests": len(measurements),
         "request_hit_requests": request_hit_count if reported else None,
     }
 
 
 def build_cache_summary(report: dict[str, Any]) -> dict[str, Any]:
+    # Older measurement-only projections do not contain the response collection.
+    # If a response collection is supplied, require a unique matching answer.
+    answers = None
+    if "responses" in report:
+        answers = {}
+        questions = {q["id"] for q in report.get("questions", []) if isinstance(q.get("id"), str)}
+        for row in report["responses"]:
+            key = row.get("round"), row.get("question_id"), row.get("side")
+            if (type(key[0]) is not int or not isinstance(key[1], str) or key[2] not in SIDES
+                    or (questions and key[1] not in questions)):
+                continue
+            answers[key] = row if key not in answers else None
     measurements = [
         item for item in report.get("measurements", [])
-        if item.get("round_role") == "evaluated"
+        if item.get("round_role") == "evaluated" and isinstance(item.get("question_id"), str) and item["question_id"]
+        and type(item.get("round")) is int and report.get("warmup_rounds", 0) < item["round"]
+        and ("rounds" not in report or item["round"] <= report["rounds"])
     ]
     sides = {
-        side: _cache_side_summary([item for item in measurements if item.get("side") == side])
+        side: _cache_side_summary([item for item in measurements if item.get("side") == side], answers)
         for side in SIDES
     }
     rates = [sides[side]["rate"] for side in SIDES if sides[side]["rate"] is not None]
@@ -274,6 +320,9 @@ def build_cache_summary(report: dict[str, Any]) -> dict[str, Any]:
     if rates:
         status = "reported"
         label = "缓存命中率已由上游 usage 报告"
+    elif any(sides[side]["status"] == "excluded" for side in SIDES):
+        status = "excluded"
+        label = "收到缓存数据，但没有完整有效的样本"
     elif any(sides[side]["status"] == "invalid" for side in SIDES):
         status = "invalid"
         label = "缓存 usage 字段无效，无法计算命中率"

@@ -55,7 +55,7 @@ class AdmissionManager:
         self._lock = lock
         try:
             self.store.recover()
-            for job in self.store.list():
+            for job in self.store.list(limit=0):
                 if job["state"] not in TERMINAL:
                     try:
                         self._verify_contract(job["configuration"])
@@ -228,6 +228,8 @@ class AdmissionManager:
                 from features.token_usage.domain import empty_result
                 report["token_usage"] = {**empty_result("gemini_native", source="admission"), "label": GEMINI_TOKEN_LABEL}
             self.store.create(task["id"], scrub(configuration, secrets), scrub(report, secrets), steps)
+            if batch and task["state"] == "failed":
+                task = self.store.queue.get(task["id"])
             if not batch and self.on_submit is not None:
                 self.on_submit(candidate["base_url"], body.candidate.model)
         else:
@@ -239,7 +241,10 @@ class AdmissionManager:
         return self.public(task["id"])
 
     def public(self, task_id, *, include_report=True):
-        job = self.store.get(task_id)
+        return self._public(self.store.get(task_id), include_report=include_report)
+
+    @staticmethod
+    def _public(job, *, include_report):
         counts = {state: sum(value == state for value in job["steps"].values()) for state in ("not_sent", "sending", "confirmed", "unknown", "not_needed")}
         result = {key: job[key] for key in ("id", "state", "created_at", "updated_at", "started_at", "finished_at", "cancel_requested", "queue_position", "report_id", "error")}
         if batch := job["configuration"].get("batch"):
@@ -249,7 +254,7 @@ class AdmissionManager:
                       progress={"total_steps": len(job["steps"]), **counts, "completed_steps": counts["confirmed"] + counts["unknown"] + counts["not_needed"]})
         result.update(candidate=reporting.endpoint_identity(job["configuration"]["candidate"]),
                       reference=reporting.endpoint_identity(job["configuration"]["reference"]),
-                      report_removed=bool(job["report_id"] and not job["report"]))
+                      report_removed=job["report_removed"] if "report_removed" in job else bool(job["report_id"] and not job["report"]))
         sending = [step for step, state in job["steps"].items() if state == "sending"]
         result["progress"]["current_steps"] = sending
         result["progress"]["phase"] = "token" if any(step.startswith("token:") for step in sending) else "questions" if sending else "waiting"
@@ -258,7 +263,7 @@ class AdmissionManager:
         return result
 
     def list(self):
-        return [self.public(job["id"], include_report=False) for job in self.store.list()]
+        return [self._public(job, include_report=False) for job in self.store.list(summaries=True)]
 
     def supply(self, task_id, api_key):
         job = self.store.get(task_id)

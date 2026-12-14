@@ -137,7 +137,8 @@ function cacheSummaryText(value) {
   const reference = value.reference?.rate === null || value.reference?.rate === undefined ? '未提供' : cacheRate(value.reference.rate);
   const request = (side) => side?.request_hit_rate == null ? '未提供' : cacheRate(side.request_hit_rate);
   const write = (side) => side?.write_rate == null ? '未提供' : cacheRate(side.write_rate);
-  return `Token 命中：候选 ${candidate} · 参照 ${reference}；请求复用：候选 ${request(value.candidate)} · 参照 ${request(value.reference)}；写入占比：候选 ${write(value.candidate)} · 参照 ${write(value.reference)}`;
+  const samples = side => `${side?.reported_requests ?? 0}/${side?.observed_requests ?? 0}`;
+  return `Token 命中：候选 ${candidate} · 参照 ${reference}；请求复用：候选 ${request(value.candidate)} · 参照 ${request(value.reference)}；写入占比：候选 ${write(value.candidate)} · 参照 ${write(value.reference)}；计入/观测：候选 ${samples(value.candidate)} · 参照 ${samples(value.reference)}`;
 }
 
 function cacheStatusLabel(value) {
@@ -145,6 +146,13 @@ function cacheStatusLabel(value) {
 }
 
 function cacheMetrics(value) {
+  if (value.cache_usage_conflict) return [['缓存汇总','同一请求的用量上报冲突，未计入'], ...cacheFields(value)];
+  const excluded = value.cache_status === 'reported' && (value.ok === false || value.protocol_completed === false || value.transport_completed === false);
+  if (excluded) return [['缓存汇总','本次请求未成功完成，仅保留上报值'], ...cacheFields(value)];
+  return cacheFields(value);
+}
+
+function cacheFields(value) {
   return [['Token 缓存命中率',cacheRate(value.cache_hit_rate)],['请求是否命中缓存',value.cache_request_hit == null ? '未提供' : (value.cache_request_hit ? '是' : '否')],['缓存命中 Token',value.cache_hit_input_tokens ?? '未提供'],['缓存写入 Token',value.cache_write_input_tokens ?? '未提供'],['缓存输入总量',value.cache_total_input_tokens ?? '未提供'],['缓存数据状态',cacheStatusLabel(value.cache_status)],['命中率口径',value.cache_rate_basis || '未提供']];
 }
 
@@ -325,7 +333,7 @@ async function viewHistoryReport(id) {
 
 async function loadReportHistory() {
   const history = (await Workbench.api('./api/reports')).reports, root = $('report-history');
-  $('report-history-count').textContent = history.length ? `已保存 ${history.length} 条 · 最多保留最近 30 条` : '暂无记录 · 最多保留最近 30 条';
+  $('report-history-count').textContent = history.length ? `已保存 ${history.length} 条 · 最多保留最近 100 条` : '暂无记录 · 最多保留最近 100 条';
   if (!history.length) { root.replaceChildren(Workbench.node('p','还没有准入报告记录。','empty')); return; }
   root.replaceChildren(...history.map(item => {
     const card = Workbench.node('article','','run-card'), title = Workbench.node('h3',`${endpointText(item.candidate || {name:item.candidate_name,model:item.candidate_model})} 对比 ${endpointText(item.reference || {name:item.reference_name,model:item.reference_model})}`);

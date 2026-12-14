@@ -29,6 +29,10 @@
        </form><button type=button>关闭</button><button type=button id="submit">保存更改</button>`;
     document.body.append(d);
     const form=d.querySelector('form');
+    if(window.lookalike) {
+      if(sub) d.querySelector('[data-tour=key-form-submit]').textContent='保存更改';
+      else d.querySelector('[data-slot=sheet-title]').textContent='编辑 API 密钥';
+    }
     d.querySelector(sub?'[aria-label]':'form + button').onclick=()=>d.remove();
     if(sub)d.querySelector('#custom').onclick=()=>actions.custom++;
     const combo=form.querySelector(sub?'#key-form-group':'[role=combobox]');
@@ -54,6 +58,7 @@
     };
     const submit=e=>{
       e.preventDefault();
+      if(window.lookalike){actions.oldTouched++;return;}
       const name=form.querySelector('input').value;
       const key='sk-'+(crypto.randomUUID()+crypto.randomUUID()).replaceAll('-','');
       actions.created.push({name,selection,key});

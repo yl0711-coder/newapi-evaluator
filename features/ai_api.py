@@ -96,6 +96,7 @@ class BatchItem(BaseModel):
     task_id: int | None
     state: str
     report_id: int | None = None
+    report_removed: bool = Field(default=False, description="报告正文已移除时不再打开链接，仍可使用逐题指标")
     metrics: dict | None = None
 
 
@@ -128,8 +129,10 @@ async def submit_batch(body):
     if body.reference_protocol and not body.reference_channel_id:
         raise HTTPException(422, "参照协议需要参照渠道")
     try:
-        ids = store.batch(batch_id)["channel_ids"]
+        reserved = store.batch(batch_id, digest=digest)
+        ids = reserved["channel_ids"]
     except KeyError:
+        reserved = None
         ids = body.channel_ids
         if isinstance(ids, str):
             ids = [c["id"] for c in registry.list() if c["enabled"] and c["id"] != body.reference_channel_id
@@ -139,7 +142,7 @@ async def submit_batch(body):
     if not ids or len(ids) != len(set(ids)):
         raise HTTPException(422, "请提供非空且不重复的渠道列表")
     limit = len(ids) if body.concurrency == "all" else min(body.concurrency, len(ids))
-    if manager.batch_limit and limit > manager.batch_limit:
+    if not reserved and manager.batch_limit and limit > manager.batch_limit:
         raise HTTPException(422, f"超出服务并发上限 {manager.batch_limit}")
     if body.reference_channel_id and body.reference_channel_id in ids:
         raise HTTPException(422, "参照渠道不能同时作为本批候选")
@@ -168,15 +171,8 @@ async def submit_temporary(body: TemporaryBatch) -> BatchResult:
     registry, store = manager.registry, manager.store
     count = len(body.candidates)
     limit = count if body.concurrency == "all" else min(body.concurrency, count)
-    if manager.batch_limit and limit > manager.batch_limit:
-        raise HTTPException(422, f"超出服务并发上限 {manager.batch_limit}")
     if not body.base_url.startswith("https://"):
         raise RegistryError("临时渠道需要 HTTPS")
-    reference = None
-    if body.reference_channel_id is not None:
-        registry.resolve(body.reference_channel_id)
-        reference = admission.AdmissionSelection(channel_id=body.reference_channel_id,
-                                                  model=body.model, protocol=body.protocol)
     candidates, fingerprints = [], []
     public_fields = [body.model, body.base_url, *(item.name for item in body.candidates)]
     for item in body.candidates:
@@ -192,6 +188,17 @@ async def submit_temporary(body: TemporaryBatch) -> BatchResult:
     digest = hashlib.sha256(json.dumps([body.model_dump(mode="json"), fingerprints],
                                         sort_keys=True).encode()).hexdigest()
     batch_id = hashlib.sha256(("temporary:" + body.idempotency_key).encode()).hexdigest()[:32]
+    try:
+        reserved = store.batch(batch_id, digest=digest)
+    except KeyError:
+        reserved = None
+    if not reserved and manager.batch_limit and limit > manager.batch_limit:
+        raise HTTPException(422, f"超出服务并发上限 {manager.batch_limit}")
+    reference = None
+    if body.reference_channel_id is not None and (not reserved or len(reserved["items"]) < count):
+        registry.resolve(body.reference_channel_id)
+        reference = admission.AdmissionSelection(channel_id=body.reference_channel_id,
+                                                  model=body.model, protocol=body.protocol)
     # Negative ordinals are batch-local, never registry IDs.
     ids = store.reserve_batch(batch_id, digest, list(range(-1, -count-1, -1)), limit)
     previous = {item["channel_id"]: item for item in store.batch(batch_id)["items"]}
@@ -330,8 +337,8 @@ def create_api():
         manager = await admission._manager()
         manager.store.seal_batch(batch_id)
         batch = batch_result(manager.store, batch_id)
-        await asyncio.gather(*(manager.cancel(row.task_id) for row in batch.items
-                               if row.task_id and row.state in {"queued", "running", "waiting_credentials"}))
+        await asyncio.shield(asyncio.gather(*(manager.cancel(row.task_id) for row in batch.items
+                             if row.task_id and row.state in {"queued", "running", "waiting_credentials"})))
         return batch_result(manager.store, batch_id)
 
     @api.post("/admission", operation_id="startAdmission", status_code=202)

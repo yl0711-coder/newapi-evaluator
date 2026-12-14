@@ -38,6 +38,54 @@ def base_report():
 
 
 class AdmissionReportingTests(unittest.TestCase):
+    def test_history_does_not_count_contradictory_evidence_or_blank_answers(self):
+        report = base_report()
+        row = dict(measurement(2, "q1", "candidate"), cache_status="reported",
+                   cache_hit_input_tokens=10, cache_total_input_tokens=100, input_tokens=100,
+                   cache_rate_basis="total_input_tokens_includes_cached_tokens", finish_reason="stop")
+        answer = dict(round=2, question_id="q1", side="candidate", content="synthetic", pair_id=row["pair_id"])
+        for changes, answers in (
+            ({"finish_reason": "content_filter"}, [answer]), ({"finish_reason": ""}, [answer]),
+            ({"input_tokens": 11}, [answer]), ({"cache_request_hit": False}, [answer]),
+            ({"pair_id": "unrelated"}, [answer]), ({}, [dict(answer, content="  ")]),
+            ({}, [answer, answer]), ({}, [dict(answer, side="reference")]),
+            ({"question_id": "unrelated"}, [dict(answer, question_id="unrelated")]),
+        ):
+            with self.subTest(changes=changes, count=len(answers)):
+                report.update(measurements=[dict(row, **changes)], responses=answers)
+                cache = reporting.finalize_report(report)["summary"]["cache"]["candidate"]
+                self.assertEqual(cache["reported_requests"], 0)
+                self.assertIsNone(cache["rate"])
+        report.update(measurements=[row], responses=[answer])
+        self.assertEqual(reporting.finalize_report(report)["summary"]["cache"]["candidate"]["rate"], .1)
+
+    def test_incomplete_or_impossible_usage_does_not_change_any_denominator(self):
+        report = {"rounds": 2, "warmup_rounds": 1}
+        good = dict(measurement(2, "ok", "candidate"), cache_status="reported", cache_hit_input_tokens=0,
+                    cache_total_input_tokens=100, cache_write_input_tokens=0)
+        bad = dict(good, cache_hit_input_tokens=90, cache_write_input_tokens=10)
+        changes = [{"transport_completed": False}, {"protocol_completed": False}, {"http_status": 302},
+                   {"status": "unknown"}, {"ok": False, "status": "protocol_error"}, {"cache_hit_input_tokens": True},
+                   {"cache_hit_input_tokens": 101}, {"cache_hit_input_tokens": -1}, {"cache_total_input_tokens": 200.5},
+                   {"cache_write_input_tokens": 11}, {"cache_hit_input_tokens": 1.5}]
+        report["measurements"] = [good] + [dict(bad, question_id=str(i), **change) for i, change in enumerate(changes)]
+        value = reporting.build_cache_summary(report)["candidate"]
+        self.assertEqual(value["observed_requests"], 1 + len(changes))
+        self.assertEqual(value["reported_requests"], 1)
+        self.assertEqual(value["total_input_tokens"], 100)
+        for key in ("rate", "request_hit_rate", "write_rate"):
+            self.assertEqual(value[key], 0.0)
+
+    def test_conflicting_duplicates_and_warmup_mislabeled_as_evaluated_are_excluded(self):
+        report = base_report()
+        report["responses"] = [dict(round=2, question_id="q1", side="candidate", content="synthetic")]
+        good = dict(measurement(2, "q1", "candidate"), cache_status="reported", cache_hit_input_tokens=10,
+                    cache_total_input_tokens=100)
+        report["measurements"] = [dict(good, round=1), good, dict(good, cache_hit_input_tokens=30)]
+        cache = reporting.build_cache_summary(report)["candidate"]
+        self.assertIsNone(cache["rate"])
+        self.assertEqual(cache["reported_requests"], 0)
+
     def test_remediation_running_one_pair_never_claims_final_similarity(self):
         report = base_report()
         report["status"] = "running"
@@ -145,6 +193,7 @@ class AdmissionReportingTests(unittest.TestCase):
 
     def test_cache_summary_is_weighted_and_does_not_turn_missing_usage_into_zero(self):
         report = base_report()
+        report["responses"] = [dict(round=2, question_id="q1", side=side, content="synthetic") for side in reporting.SIDES]
         report["measurements"] = [measurement(2, "q1", side) for side in reporting.SIDES]
         report["measurements"][0].update(
             cache_status="reported", cache_hit_input_tokens=40, cache_total_input_tokens=100,
@@ -172,6 +221,7 @@ class AdmissionReportingTests(unittest.TestCase):
 
     def test_cache_summary_distinguishes_zero_hit_from_missing_and_counts_writes(self):
         report = base_report()
+        report["responses"] = [dict(round=2, question_id="q1", side=side, content="synthetic") for side in reporting.SIDES]
         report["measurements"] = [measurement(2, "q1", "candidate"), measurement(2, "q1", "reference")]
         report["measurements"][0].update(
             cache_status="reported", cache_hit_input_tokens=0, cache_write_input_tokens=50,
@@ -187,7 +237,7 @@ class AdmissionReportingTests(unittest.TestCase):
         self.assertIsNone(cache["reference"]["request_hit_rate"])
 
     def test_reuse_and_token_rates_have_distinct_denominators(self):
-        report = base_report()
+        report = {"rounds": 2, "warmup_rounds": 1}
         rows = []
         for index, (hit, total, write) in enumerate(((90, 100, 10), (0, 900, 800))):
             row = measurement(2, str(index), "candidate")

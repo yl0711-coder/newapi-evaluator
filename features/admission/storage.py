@@ -16,7 +16,7 @@ from . import reporting
 
 REPORT_DIR = DATA_DIR / "admission"
 DB_PATH = REPORT_DIR / "reports.db"
-MAX_REPORTS = 30
+MAX_REPORTS = 100
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 
 SCHEMA = """
@@ -166,8 +166,9 @@ def list_reports(limit: int = MAX_REPORTS) -> list[dict[str, Any]]:
             "reference_name,reference_model,report_json FROM reports "
             "ORDER BY created_at DESC,id DESC LIMIT ?",
             (limit,),
-        ).fetchall()
-    return [_summary(row) for row in rows]
+        )
+        # A technical report may be 4 MiB. Keep only the current body in memory.
+        return [_summary(row) for row in rows]
 
 
 def get_report(report_id: int) -> dict[str, Any] | None:
@@ -430,6 +431,11 @@ class JobStore:
             if batch := configuration.get("batch"):
                 conn.execute("INSERT INTO admission_batch_items(batch_id,channel_id,task_id) VALUES(?,?,?)",
                              (batch["id"], batch["channel_id"], task_id))
+                # The idempotency digest matched, and a crash before this first
+                # snapshot left no claimable batch item or permission to send.
+                conn.execute("""UPDATE eval_workflow_tasks SET state='queued',error='',finished_at=NULL,updated_at=?
+                    WHERE id=? AND task_type=? AND state='failed' AND error='任务创建未完成'
+                    AND attempts=0 AND cancel_requested=0""", (time.time(), task_id, BATCH_TYPE))
             conn.executemany("INSERT OR IGNORE INTO admission_steps(task_id,step_id,state) VALUES(?,?,'not_sent')",
                              [(task_id, step) for step in steps])
 
@@ -457,15 +463,24 @@ class JobStore:
                 raise KeyError("批次不存在")
             conn.executemany("INSERT OR IGNORE INTO admission_batch_items(batch_id,channel_id) VALUES(?,?)",
                              [(batch_id, key) for key in json.loads(row[0])])
+            # Commit the whole stop intent before awaiting any worker. Both
+            # begin_step and process recovery must see it even if we exit now.
+            conn.execute("""UPDATE eval_workflow_tasks SET cancel_requested=1,updated_at=?
+                WHERE task_type=? AND state IN ('queued','running','waiting_credentials') AND id IN
+                (SELECT task_id FROM admission_batch_items WHERE batch_id=?)""", (time.time(), BATCH_TYPE, batch_id))
 
-    def batch(self, batch_id):
+    def batch(self, batch_id, *, digest=None):
         with self.connect() as conn:
             batch = conn.execute("SELECT * FROM admission_batches WHERE id=?", (batch_id,)).fetchone()
             if not batch:
                 raise KeyError("批次不存在")
-            rows = conn.execute("""SELECT i.channel_id,i.task_id,i.metrics,COALESCE(t.state,'rejected') AS state,j.report_id
+            if digest is not None and batch["digest"] != digest:
+                raise Conflict("批次已使用不同参数")
+            rows = conn.execute("""SELECT i.channel_id,i.task_id,i.metrics,COALESCE(t.state,'rejected') AS state,
+                j.report_id,(j.report_id IS NOT NULL AND r.id IS NULL) AS report_removed
                 FROM admission_batch_items i LEFT JOIN eval_workflow_tasks t ON t.id=i.task_id
-                LEFT JOIN admission_jobs j ON j.task_id=t.id WHERE batch_id=? ORDER BY t.id""", (batch_id,)).fetchall()
+                LEFT JOIN admission_jobs j ON j.task_id=t.id LEFT JOIN reports r ON r.id=j.report_id
+                WHERE i.batch_id=? ORDER BY t.id""", (batch_id,)).fetchall()
         return {"batch_id": batch_id, "concurrency": batch["concurrency"],
                 "channel_ids": json.loads(batch["channel_ids"]),
                 "items": [{**dict(row), "metrics": json.loads(row["metrics"] or "null")} for row in rows]}
@@ -475,7 +490,7 @@ class JobStore:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("""SELECT t.id FROM eval_workflow_tasks t
                 JOIN admission_batch_items i ON i.task_id=t.id JOIN admission_batches b ON b.id=i.batch_id
-                WHERE t.task_type=? AND t.state='queued' AND
+                WHERE t.task_type=? AND t.state='queued' AND t.cancel_requested=0 AND
                 (SELECT count(*) FROM admission_batch_items x JOIN eval_workflow_tasks a ON a.id=x.task_id
                  WHERE x.batch_id=b.id AND a.state='running') < b.concurrency
                 ORDER BY t.created_at,t.id LIMIT 1""", (BATCH_TYPE,)).fetchone()
@@ -505,10 +520,31 @@ class JobStore:
                 "step_results": {item["step_id"]: json.loads(item["result_json"]) for item in results},
                 "queue_position": int(position) if task["state"] in {"queued", "running", "waiting_credentials"} else None}
 
-    def list(self, limit=MAX_REPORTS):
+    def list(self, limit=MAX_REPORTS, *, summaries=False):
         with self.connect() as conn:
-            ids = conn.execute("SELECT j.task_id FROM admission_jobs j JOIN eval_workflow_tasks t ON t.id=j.task_id WHERE t.state IN ('queued','running','waiting_credentials') ORDER BY t.created_at,t.id").fetchall()
-            ids += conn.execute("SELECT j.task_id FROM admission_jobs j JOIN eval_workflow_tasks t ON t.id=j.task_id WHERE t.state IN ('succeeded','failed','cancelled') ORDER BY t.created_at DESC,t.id DESC LIMIT ?", (min(500, max(1, limit)),)).fetchall()
+            conn.execute("BEGIN")
+            ids = conn.execute("SELECT j.task_id,t.task_type FROM admission_jobs j JOIN eval_workflow_tasks t ON t.id=j.task_id WHERE t.state IN ('queued','running','waiting_credentials') ORDER BY t.created_at,t.id").fetchall()
+            active_count = len(ids)
+            ids += conn.execute("SELECT j.task_id,t.task_type FROM admission_jobs j JOIN eval_workflow_tasks t ON t.id=j.task_id WHERE t.state IN ('succeeded','failed','cancelled') ORDER BY t.created_at DESC,t.id DESC LIMIT ?", (min(500, max(0, limit)),)).fetchall()
+            if summaries:
+                # Polling the queue must not load up to 100 technical bodies, prompt
+                # snapshots and step results. Read only the public identity and progress.
+                positions = {}
+                result = []
+                for index, (task_id, kind) in enumerate(ids):
+                    row = conn.execute("""SELECT t.id,t.state,t.created_at,t.updated_at,t.started_at,t.finished_at,
+                        t.cancel_requested,t.error,j.report_id,(j.report_id IS NOT NULL AND r.id IS NULL) AS removed,
+                        json_extract(j.configuration_json,'$.candidate','$.reference','$.batch') AS endpoints
+                        FROM admission_jobs j JOIN eval_workflow_tasks t ON t.id=j.task_id
+                        LEFT JOIN reports r ON r.id=j.report_id WHERE j.task_id=?""", (task_id,)).fetchone()
+                    candidate, reference, batch = json.loads(row["endpoints"])
+                    positions[kind] = positions.get(kind, 0) + 1
+                    steps = dict(conn.execute("SELECT step_id,state FROM admission_steps WHERE task_id=?", (task_id,)))
+                    result.append({**dict(row), "cancel_requested": bool(row["cancel_requested"]), "steps": steps,
+                                   "configuration": {"candidate": candidate, "reference": reference, "batch": batch},
+                                   "report_removed": bool(row["removed"]),
+                                   "queue_position": positions[kind] if index < active_count else None})
+                return result
         return [self.get(row[0]) for row in ids]
 
     @staticmethod

@@ -22,7 +22,8 @@ let supported=false;
 const batchId='b'.repeat(32);
 const batchResponse=state=>({batch_id:batchId,done:state!=='running',
   items:batches.at(-1).candidates.map((c,i)=>({channel_id:-(i+1),state,
-    ...(state==='succeeded'?{report_id:42+i,metrics:{planned:6,ok:6}}:{})}))});
+    ...(state==='succeeded'?{report_id:42+i,metrics:{planned:6,ok:6}}:
+        state==='cancelled'?{report_id:9+i,report_removed:true}:{})}))});
 // Exercise the real normalization, encryption and public response with synthetic inputs.
 function insert(data) {
   const script = `
@@ -67,6 +68,8 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
           if(phase.endsWith('timeout'))return route.abort();
           return route.fulfill({status:202,json:batchResponse('running')});
         }
+        if(action==='admission/batches/'+batchId && req.method()==='GET' && phase.endsWith('-poll-failed'))
+          return route.abort();
         if(action==='admission/batches/'+batchId && req.method()==='GET')
           return route.fulfill({json:batchResponse('succeeded')});
         if(action==='admission/batches/'+batchId+'/cancel' && phase.endsWith('cancel-timeout'))return route.abort();
@@ -158,9 +161,15 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       await panel.locator('#resume').click();
       await panel.getByText(/请先登录 Eval/).waitFor();
       assert(await panel.locator('#test').isDisabled());
-      phase=system+'-resume';
+      phase=system+'-poll-failed';
+      await panel.locator('#resume').click();
+      await panel.locator('#cancel').waitFor();
+      await panel.locator('#resume').waitFor();
+      const submitted=batches.length;
+      phase=system+'-resume-read';
       await panel.locator('#resume').click();
       await panel.getByText(/报告 #42/).waitFor();
+      assert.equal(batches.length,submitted,'known batch recovery must not resend keys on a read timeout');
       assert.equal(await panel.locator('#outcomes a').getAttribute('href'),'https://eval.invalid/admission/?report=42');
       assert(JSON.stringify(request)===JSON.stringify(batches.at(-1)));
       assert.equal(await panel.locator('#pending input:checked').count(),0);
@@ -177,6 +186,8 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       phase=system+'-cancel-retry';
       await panel.locator('#resume').click();
       await panel.getByText(/已取消/).first().waitFor();
+      assert.equal(await panel.locator('#outcomes a').count(),0);
+      assert.match(await panel.locator('#outcomes').innerText(),/报告正文已移除/);
       assert.equal(batches.at(-1).reference_channel_id,15);
       assert.equal(batches.at(-1).candidates.length,2);
       assert.equal(batches.length,previous+3);
@@ -208,7 +219,7 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       assert.equal(await panel.locator('#pending input:enabled').count(),0);
       assert.equal(await site.evaluate(()=>actions.oldTouched),0);
       records.length=0;
-      for(const scenario of ['wrong','changed','edit','conflict','mismatch','narrow']){
+      for(const scenario of ['wrong','changed','edit','lookalike','conflict','mismatch','narrow']){
         const before=writes.length, prior=reads;
         phase=system+'-'+scenario;await open(system);
         await panel.locator('#groups input').first().waitFor();
@@ -277,6 +288,6 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       await targetPage.close();
     }
     assert(writes.length===7 && writes.every(m=>m==='POST'));
-    console.log(JSON.stringify({status:'passed',checks:42,mockRequests,real_upstream_tested:false}));
+    console.log(JSON.stringify({status:'passed',checks:48,mockRequests,real_upstream_tested:false}));
   }finally{await browser.close()}
 })().catch(err=>{console.error(JSON.stringify({status:'failed',phase,error:err.name,line:err.stack?.match(/edge_key_ui.cjs:(\d+)/)?.[1]}));process.exitCode=1});

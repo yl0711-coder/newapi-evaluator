@@ -25,7 +25,7 @@
 - `concurrency` 默认为 4，正整数限制本批在运行的候选任务数，`"all"` 让全部目标渠道并发运行。各渠道内部仍按轮次依次出题。可选进程环境变量 `EVAL_ADMISSION_BATCH_LIMIT` 缺省或 0 表示不额外限制，正整数限制所有批次共享的运行槽位。单批要求超过上限返回 422，多批合计超限时等空位。并发启动不保证网络同时到达。普通双端 FIFO 独立于批量执行。
 - 一批一个唯一幂等键。网络中断按完全相同参数、同一键重试，改变请求需换键。相同键不同参数返回 409。已提交的任务不会重发。进程重启时重新核验请求合同和渠道连接，已发未确认步骤记 unknown。连接变化需新建任务。
 - 返回 202 和 `batch_id`。每 2–5 秒调用 `GET /admission/batches/{batch_id}` 直到 `done=true`。检查 counts 和每个 item 的 state。rejected 表示渠道无法入队，not_submitted 表示提交中断尚未创建，按原键重试或取消。succeeded 仅表示执行结束，逐题看 metrics 的 planned、observed、ok 和 questions。双端另看 metrics.reference，候选与参照分开判断。时间单位毫秒，缺失不代表零。成功返回不保证答对。
-- `POST /admission/batches/{batch_id}/cancel` 停止整批，已发送的请求可能计费。单项使用 `POST /runs/admission/{task_id}/cancel`。完整报告沿用工作台最近 30 份的全局保留策略，含普通准入。大批次可能淘汰较早的正文。批次保留无正文的逐题运行指标。授权查看原有报告使用 `/admission/api/reports/{report_id}`（相对站点根），不要把报告正文复制到开发日志。
+- `POST /admission/batches/{batch_id}/cancel` 停止整批，已发送的请求可能计费。单项使用 `POST /runs/admission/{task_id}/cancel`。普通、已存渠道批量和临时分组准入合计保留最近 100 份完整报告。第 101 份保存时移除最早一份，不影响活跃任务。删除或移除后，批次仍保留无正文的逐题指标和历史编号，`report_removed=true` 表示正文不可再打开。授权查看原有报告使用 `/admission/api/reports/{report_id}`（相对站点根），不要把报告正文复制到开发日志。
 
 ## 临时分组准入
 

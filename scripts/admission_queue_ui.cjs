@@ -65,6 +65,7 @@ function finishResponse(res, body, protocol = 'openai') {
     }
     if (protocol === 'anthropic') {
       res.end('data: ' + JSON.stringify({type:'content_block_delta', delta:{type:'text_delta', text:'Synthetic queue answer'}}) + '\n\ndata: ' +
+        JSON.stringify({type:'message_delta', delta:{stop_reason:'end_turn'}}) + '\n\ndata: ' +
         JSON.stringify({type:'message_stop'}) + '\n\n');
       return;
     }
@@ -713,6 +714,7 @@ async function run() {
   assert.equal(await direct.locator('#pair-summary tr').count(),6);
   await direct.close();
   await page.locator('#report-history-panel > summary').click();
+  assert.match(await page.locator('#report-history-count').innerText(),/最近 100 条/);
   await page.locator('#refresh-reports').click();
   await until(() => page.locator('#report-history article').count().then(count => count === 3), 'Completed and canceled reports appear in history');
   await card(page, first).getByRole('button', {name:'查看进度', exact:true}).click();

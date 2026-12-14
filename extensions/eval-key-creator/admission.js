@@ -57,7 +57,8 @@ async function admissionRequest(op,id,data) {
     if(op==='check') return {supported:body.paths?.['/admission/temporary']?.post?.operationId==='startTemporaryAdmission'};
     if(op==='catalog') return {channels:body.channels.map(c=>[c.id,c.name]),models:body.models.map(m=>m.model)};
     return {batch_id:body.batch_id,done:body.done,items:body.items.map(x=>({
-      index:-x.channel_id-1,state:x.state,report:x.report_id,ok:x.metrics?.ok,planned:x.metrics?.planned,
+      index:-x.channel_id-1,state:x.state,report:x.report_id,removed:x.report_removed===true,
+      ok:x.metrics?.ok,planned:x.metrics?.planned,
       reference:x.metrics?.reference?.ok
     }))};
   } catch { return {error:true}; }
@@ -130,7 +131,9 @@ async function runBatch(batch,op) {
       row.textContent=batch.items[x.index].group+' · '+(states[x.state]||'未知')+
         (Number.isInteger(x.ok)?' · 候选 '+x.ok+'/'+x.planned:'')+
         (Number.isInteger(x.reference)?' · 参照 '+x.reference+'/'+x.planned:'');
-      if(Number.isSafeInteger(x.report) && x.report>0) {
+      if(x.removed) {
+        row.append(' · 报告正文已移除');
+      } else if(Number.isSafeInteger(x.report) && x.report>0) {
         const link=document.createElement('a');
         link.href=evalOrigin+'/admission/?report='+x.report;
         link.target='_blank';
@@ -144,7 +147,8 @@ async function runBatch(batch,op) {
     if(result.done) return finishBatch();
     $('cancel').hidden=false;
     $('cancel').disabled=false;
-    if(result.items.some(x=>['waiting_credentials','not_submitted'].includes(x.state))) {
+    batch.needsCredentials=result.items.some(x=>['waiting_credentials','not_submitted'].includes(x.state));
+    if(batch.needsCredentials) {
       $('resume').hidden=false;
       return;
     }
@@ -188,5 +192,9 @@ $('test').onclick=async()=>{
   }
   await runBatch(activeBatch,'start');
 };
-$('resume').onclick=()=>runBatch(activeBatch,activeBatch.cancelling?'cancel':'start');
+$('resume').onclick=()=>{
+  if(!activeBatch) return;
+  const op=activeBatch.cancelling?'cancel':activeBatch.id&&!activeBatch.needsCredentials?'read':'start';
+  return runBatch(activeBatch,op);
+};
 $('cancel').onclick=()=>runBatch(activeBatch,'cancel');

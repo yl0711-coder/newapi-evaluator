@@ -14,6 +14,8 @@ OUTPUT = Path("/EXTERNAL_TEST_EVIDENCE")
 class TestManifestTests(unittest.TestCase):
     def test_release_cross_feature_modules_are_required_in_both_plans(self):
         required = {"tests.test_request_fidelity", "tests.test_admission_raw_response",
+                    "tests.test_cache_acceptance", "tests.test_admission_responses", "tests.test_admission_regressions",
+                    "tests.test_stability_responses", "tests.test_ai_api", "tests.test_admission_queue",
                     "tests.test_admission_reporting", "tests.test_channel_monitor"}
         for plan in (admission, integrity):
             with self.subTest(plan=plan.__name__):

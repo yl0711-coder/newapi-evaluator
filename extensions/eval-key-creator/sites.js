@@ -80,7 +80,10 @@ async function upstream(op, expected, target) {
       if (sub) {
         one(form,'fieldset[data-tour="key-form-provider"]');
         one(form,'input[data-tour="key-form-name"]');
-        require(!dialog.querySelector('[data-tour="key-form-submit"]:disabled'));
+        const action=one(dialog,'button[type=submit][form=key-form][data-tour="key-form-submit"]');
+        require(action.form===form && !action.disabled &&
+          /^(创建|新建|Create)(?:\s*(?:API\s*)?(?:密钥|Key))?$/i.test(text(action)),
+          '无法确认是新建密钥表单，已停止。');
       } else {
         require(createLabel.test(text(one(dialog,'[data-slot=sheet-title]'))));
         require(one(form,'input[name=tokenCount]').value==='1' && !form.inert);
@@ -206,7 +209,7 @@ async function upstream(op, expected, target) {
           if (!fields.length) return false;
           const value=only(fields).value;
           if (!/^sk-[A-Za-z0-9_-]{16,}$/.test(value)) return false;
-          require(row.isConnected && findRow(target.name)[0]===row && value.startsWith(mask.slice(0,7)) &&
+          require(row.isConnected && only(findRow(target.name))===row && value.startsWith(mask.slice(0,7)) &&
             value.endsWith(mask.slice(-4)),'新 Key 掩码不一致，未同步。');
           return value;
         },'未取得本次新建的 Key，未同步。');

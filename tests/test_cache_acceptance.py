@@ -39,6 +39,74 @@ class CacheAcceptanceTests(unittest.TestCase):
   self.assertFalse(validate_session_prefixes(evidence, 1))
 
 class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    def test_native_output_and_projected_counts_must_not_contradict_a_success(self):
+        for output in ([], [{"type": "message", "content": [{"type": "refusal", "refusal": "test"}]}],
+                       [{"type": "message", "status": "incomplete",
+                         "content": [{"type": "output_text", "text": "partial"}]}],
+                       [{"type": "message", "content": [{"type": "output_text", "text": "  "}]}]):
+            with self.subTest(output=output):
+                item = ev()
+                item["response"]["output"] = output
+                self.assertFalse(parse_completed_event(item, 1, "continuation").valid)
+        for extra in ({"input_tokens": 10}, {"cache_hit_input_tokens": 0}, {"cache_total_input_tokens": False},
+                      {"cache_status": "invalid"}, {"cache_request_hit": False}):
+            with self.subTest(extra=extra):
+                self.assertFalse(parse_completed_event(dict(ev(), **extra), 1, "continuation").valid)
+        projected = dict(finish_reason="completed", input_tokens=500,
+                         cache_metrics=dict(input_tokens=100, cache_hit_input_tokens=99, cache_status="reported"))
+        self.assertFalse(parse_completed_event(projected, 1, "continuation").valid)
+
+    def test_projection_cannot_override_a_failed_or_conflicting_native_event(self):
+        metrics = dict(input_tokens=100, cache_hit_input_tokens=99, cache_status="reported")
+        for change in ({"type": "response.failed"}, {"type": "response.in_progress"},
+                       {"finish_reason": "failed"}, {"protocol_completed": False},
+                       {"transport_completed": False}, {"protocol_error": "protocol_error"},
+                       {"response": {"status": "completed", "error": {"code": "synthetic"}}},
+                       {"response": {"status": "completed"}}, {"response": ev(100, 0)["response"]},
+                       {"cache_metrics": dict(metrics, cache_status="invalid")}):
+            with self.subTest(fields=list(change)):
+                item = dict(ev(), response_status="completed", cache_metrics=metrics)
+                item.update(change)
+                self.assertFalse(parse_completed_event(item, 1, "continuation").valid)
+
+    async def test_session_and_response_evidence_must_agree_without_type_coercion(self):
+        for case in ("id", "previous_id", "session", "prefix_type", "prefix_order", "turn", "blank"):
+            with self.subTest(case=case):
+                payload = self.evidence("quick")
+                item = payload["candidate_sessions"][0][1]
+                row = payload["prefix_evidence"][0]
+                if case == "id":
+                    item["response_id"] = "different"
+                elif case == "previous_id":
+                    item["response"]["previous_response_id"] = "different"
+                elif case == "session":
+                    row["session_id"] = "different"
+                elif case == "prefix_type":
+                    row["current_input"] = [row["current_input"][0], False]
+                elif case == "prefix_order":
+                    payload["prefix_evidence"][2].update(
+                        previous_input=[{"a": 1, "b": 2}], current_input=[{"b": 2, "a": 1}, 3])
+                    self.assertFalse(validate_session_prefixes([payload["prefix_evidence"][2]], 1))
+                elif case == "turn":
+                    item["turn_index"] = 2
+                else:
+                    for entry in payload["prefix_evidence"]:
+                        entry.update(fixed_fingerprint=" ", previous_fingerprint=" ")
+                result = await self.evaluate(payload)
+                self.assertEqual(result["label"], "待复测")
+                self.assertFalse(result["evidence_complete"])
+                self.assertIsNone(result["admitted_continuation_rate"])
+
+    def test_explicit_zero_missing_and_invalid_are_distinct(self):
+        for usage, expected in (({}, "not_reported"), ({"input_tokens": 10}, "unavailable"),
+                                ({"input_tokens": 10, "input_tokens_details": []}, "invalid"),
+                                ({"input_tokens": 10, "input_tokens_details": {"cached_tokens": None}}, "invalid"),
+                                ({"input_tokens": 10, "input_tokens_details": {"cached_tokens": 0}}, "reported")):
+            sample = parse_completed_event({"type": "response.completed", "response": {
+                "status": "completed", "usage": usage}}, 1, "continuation")
+            self.assertEqual(sample.usage_status, expected)
+            self.assertEqual(sample.abnormal_zero, expected == "reported")
+
     def evidence(self, mode):
         plan = build_plan(mode)
         payload = {'mode': mode, 'prefix_evidence': [], 'reference_ok': True}
@@ -78,6 +146,7 @@ class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.evaluate(body)
                 self.assertEqual(result['label'], '高缓存档通过')
                 self.assertAlmostEqual(result['continuation_rate'], .98)
+                self.assertAlmostEqual(result['admitted_continuation_rate'], .98)
                 self.assertEqual(result['valid_continuations'], valid)
                 self.assertIsInstance(result['reference_samples'], list)
                 self.assertEqual(result['reference_sample_count'], build_plan(mode)['reference_requests'])
@@ -85,6 +154,9 @@ class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.evaluate(body))['label'], '待复测')
                 flat = await self.evaluate(dict(mode=mode, candidate_events=[ev(), ev()], complete=True, reference_ok=True))
                 self.assertEqual(flat['label'], '待复测')
+                self.assertIsNone(flat['admitted_continuation_rate'])
+                self.assertEqual(flat['observed_continuations'], 1)
+                self.assertEqual(flat['planned_continuations'], valid)
 
     async def test_bad_control_and_disconnected_turn_are_not_passes(self):
         body = self.evidence('formal')

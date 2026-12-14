@@ -373,7 +373,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         ]})
         self.assertEqual(invalid.status_code, 400)
 
-    async def test_admission_reports_roll_over_at_thirty_without_keys(self):
+    async def test_admission_reports_roll_over_at_one_hundred_without_keys(self):
         base_report = {
             "version": 1,
             "created_at": "2026-09-07T10:30:00.000Z",
@@ -401,18 +401,21 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             "summary": {"candidate": {"completed": 1}},
         }
         ids = []
-        for index in range(31):
+        for index in range(101):
             response = await self.client.post(
                 "/admission/api/reports",
-                json={**base_report, "created_at": f"2026-09-07T10:30:{index:02d}.000Z"},
+                json={**base_report, "created_at": f"2026-09-07T10:30:00.{index:03d}Z"},
             )
             self.assertEqual(response.status_code, 201, response.text)
             ids.append(response.json()["id"])
+            if len(ids) == 100:
+                full = (await self.client.get("/admission/api/reports")).json()["reports"]
+                self.assertEqual([row["id"] for row in full], ids[::-1])
+                self.assertEqual((await self.client.get(f"/admission/api/reports/{ids[0]}")).status_code, 200)
 
         reports = (await self.client.get("/admission/api/reports")).json()["reports"]
-        self.assertEqual(len(reports), 30)
-        self.assertEqual(reports[0]["id"], ids[-1])
-        self.assertEqual(reports[-1]["id"], ids[1])
+        self.assertEqual(len(reports), 100)
+        self.assertEqual([row["id"] for row in reports], ids[1:][::-1])
         self.assertEqual((await self.client.get(f"/admission/api/reports/{ids[0]}")).status_code, 404)
         detail = await self.client.get(f"/admission/api/reports/{ids[-1]}")
         self.assertEqual(detail.status_code, 200)
@@ -420,7 +423,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.key, detail.text)
         deleted = await self.client.delete(f"/admission/api/reports/{ids[-1]}")
         self.assertEqual(deleted.status_code, 200)
-        self.assertEqual(len((await self.client.get("/admission/api/reports")).json()["reports"]), 29)
+        self.assertEqual(len((await self.client.get("/admission/api/reports")).json()["reports"]), 99)
 
         unsafe = {**base_report, "candidate": {**base_report["candidate"], "api_key": self.key}}
         response = await self.client.post("/admission/api/reports", json=unsafe)

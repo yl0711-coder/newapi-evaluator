@@ -92,6 +92,56 @@ class ResponsesRequestTests(unittest.TestCase):
 
 
 class ResponsesMeasurementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_output_block_and_incomplete_output_cannot_be_accepted(self):
+        delta = event("response.output_text.delta", delta="A")
+        closed = event("response.output_text.done", text="A")
+        incomplete = {"type": "message", "status": "incomplete",
+                      "content": [{"type": "output_text", "text": "A"}]}
+        for case, body in (
+            ("late_delta", delta + closed + delta + terminal()),
+            ("duplicate_done", delta + closed + closed + terminal()),
+            ("partial_item", delta + terminal(output=[incomplete])),
+            ("inconsistent_name", delta + terminal().replace(b"event: response.completed", b"event: error")),
+        ):
+            with self.subTest(case=case):
+                result, events = await self.measure(body)
+                self.assertEqual(result["status"], "protocol_error")
+                self.assertFalse(result["protocol_completed"])
+                self.assertEqual("".join(e.get("content", "") for e in events), "A")
+
+    async def test_only_matching_native_terminal_usage_can_enter_the_summary(self):
+        from features.admission.reporting import build_cache_summary
+
+        early = event("response.created", response={"id": "one", "status": "in_progress", "usage": {
+            "input_tokens": 10, "input_tokens_details": {"cached_tokens": 5}, "output_tokens": 2}})
+        text = event("response.output_text.delta", delta="synthetic")
+        usage = {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 0}}
+        end = terminal(id="one", usage=usage)
+        for name, body, status, rate in (
+            ("early", early + text + terminal(id="one"), "completed", None),
+            ("zero", early + text + end, "completed", 0.0),
+            ("wrong_id", early + text + terminal(id="two", usage=usage), "protocol_error", None),
+            ("wrong_delta", early + event("response.output_text.delta", delta="X", response_id="two") + end, "protocol_error", None),
+            ("conflicting_ids", text + event("response.completed", response_id="two",
+                response={"id": "one", "status": "completed", "usage": usage}), "protocol_error", None),
+            ("duplicate", text + end + end, "protocol_error", None),
+            ("out_of_order", text + end + early, "protocol_error", None),
+            ("early_done", text + b"data: [DONE]\n\n" + end, "protocol_error", None),
+            ("contradiction", text + terminal(usage=usage, incomplete_details={"reason": "other"}), "protocol_error", None),
+            ("envelope_only", text + event("response.completed", usage=usage, response={"status": "completed"}), "completed", None),
+            ("error", text + terminal("failed", usage=usage), "upstream_error", None),
+        ):
+            with self.subTest(name=name):
+                row, _ = await self.measure(body)
+                self.assertEqual(row["status"], status)
+                if name in {"early", "envelope_only"}:
+                    self.assertIsNone(row["input_tokens"])
+                    self.assertIsNone(row["output_tokens"])
+                    self.assertEqual(row["cache_status"], "not_reported")
+                cache = build_cache_summary({"measurements": [dict(row, round=1, round_role="evaluated")]})["candidate"]
+                self.assertEqual(cache["rate"], rate)
+                self.assertEqual(cache["reported_requests"], int(rate is not None))
+
     async def measure(self, *chunks, status=200):
         stream = FixtureStream(chunks)
         def handler(request):

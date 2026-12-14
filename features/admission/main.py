@@ -16,7 +16,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from shared.redaction import scrub
-from features.token_usage.domain import normalize_usage, tokens as reported_token_count
+from features.admission.evidence import (cache_usage, empty_cache_metrics as _empty_cache_metrics,
+                                         response_identity, response_output)
+from features.token_usage.domain import tokens as reported_token_count
 
 
 ROOT = Path(__file__).resolve().parent
@@ -443,21 +445,6 @@ def _usage_output_tokens(payload: dict[str, Any]) -> int | None:
     return None
 
 
-def _empty_cache_metrics() -> dict[str, Any]:
-    return {
-        "input_tokens": None,
-        "cache_hit_input_tokens": None,
-        "cache_write_input_tokens": None,
-        "cache_total_input_tokens": None,
-        "cache_hit_rate": None,
-        "cache_request_hit": None,
-        "cache_request_hit_rate": None,
-        "cache_write_rate": None,
-        "cache_status": "not_reported",
-        "cache_rate_basis": "",
-    }
-
-
 def _usage_protocol(payload: dict[str, Any], requested: str | None) -> str:
     # A gateway such as Sub2API can emit native Anthropic message events while
     # forwarding a non-Claude model or while the caller selected another
@@ -484,62 +471,10 @@ def _usage_protocol(payload: dict[str, Any], requested: str | None) -> str:
 def _usage_cache_metrics(payload: dict[str, Any], requested_protocol: str | None = None) -> dict[str, Any] | None:
     response = payload.get("response") if isinstance(payload.get("response"), dict) else {}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
-    usage_candidates = [payload.get("usage"), response.get("usage"), message.get("usage")]
     protocol = _usage_protocol(payload, requested_protocol)
-    for usage in usage_candidates:
-        if not isinstance(usage, dict):
-            continue
-        normalized = normalize_usage(usage, protocol)
-        if normalized is None:
-            continue
-        input_tokens = normalized["input_tokens"]
-        result = _empty_cache_metrics()
-        result["input_tokens"] = input_tokens
-        if normalized["invalid"]:
-            result["cache_status"] = "invalid"
-            return result
-        if protocol == "anthropic" and (normalized["cache_read_input_tokens"] is not None
-                                         or normalized["cache_creation_input_tokens"] is not None):
-            hit = normalized["cache_read_input_tokens"] or 0
-            write = normalized["cache_creation_input_tokens"] or 0
-            total = normalized["normalized_input_tokens"]
-            if total is None or total <= 0:
-                result["cache_status"] = "invalid"
-                return result
-            result.update(
-                cache_hit_input_tokens=hit,
-                cache_write_input_tokens=write,
-                cache_total_input_tokens=total,
-                cache_hit_rate=round(hit / total, 6),
-                cache_request_hit=hit > 0,
-                cache_request_hit_rate=1.0 if hit > 0 else 0.0,
-                cache_write_rate=round(write / total, 6),
-                cache_status="reported",
-                cache_rate_basis="uncached_input_plus_cache_read_and_write",
-            )
-            return result
-        details_key = "input_tokens_details" if protocol == "responses" else "prompt_tokens_details"
-        details = usage.get(details_key)
-        if isinstance(details, dict) and "cached_tokens" in details:
-            hit = normalized["cached_tokens"]
-            if hit is None or input_tokens is None or input_tokens <= 0:
-                result["cache_status"] = "invalid"
-                return result
-            result.update(
-                cache_hit_input_tokens=hit,
-                cache_total_input_tokens=input_tokens,
-                cache_hit_rate=round(hit / input_tokens, 6),
-                cache_request_hit=hit > 0,
-                cache_request_hit_rate=1.0 if hit > 0 else 0.0,
-                cache_status="reported",
-                cache_rate_basis="total_input_tokens_includes_cached_tokens",
-            )
-            return result
-        if input_tokens is not None:
-            result.update(cache_total_input_tokens=input_tokens,
-                          cache_status="unavailable",
-                          cache_rate_basis="total_input_tokens_includes_cached_tokens"
-                          if protocol in {"openai", "responses"} else "total_input_tokens")
+    for usage in (payload.get("usage"), response.get("usage"), message.get("usage")):
+        result = cache_usage(usage, protocol)
+        if result["cache_status"] != "not_reported":
             return result
     return None
 
@@ -555,6 +490,8 @@ def _stream_event(
     output_tokens: int | None = None,
     actual_model: str = "",
     upstream_request_id: str = "",
+    response_id: str | None = "",
+    wire_type: str = "",
     system_fingerprint: str = "",
     response_status: str = "",
     protocol_error: str = "",
@@ -580,6 +517,8 @@ def _stream_event(
         "output_tokens": output_tokens,
         "actual_model": actual_model,
         "upstream_request_id": upstream_request_id,
+        **({"response_id": response_id} if response_id != "" else {}),
+        "wire_type": wire_type,
         "system_fingerprint": system_fingerprint,
         "response_status": response_status,
         "protocol_error": protocol_error,
@@ -597,10 +536,12 @@ def _stream_event(
     }
 
 
-def _response_metadata(payload: dict[str, Any]) -> dict[str, str]:
+def _response_metadata(payload: dict[str, Any]) -> dict[str, str | None]:
     response = payload.get("response") if isinstance(payload.get("response"), dict) else {}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
     return {
+        "wire_type": str(payload.get("type") or ""),
+        "response_id": response_identity(payload),
         "actual_model": str(payload.get("model") or response.get("model") or message.get("model") or ""),
         "upstream_request_id": str(payload.get("id") or response.get("id") or message.get("id") or ""),
         "system_fingerprint": str(
@@ -701,11 +642,21 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
     if protocol == "gemini":
         return _gemini_event(payload)
     metadata = _response_metadata(payload)
-    output_tokens = _usage_output_tokens(payload)
+    event_type = str(payload.get("type") or "")
     if payload.get("type") == "error" or payload.get("error"):
         return _stream_event(response_format={"openai": "chat_delta", "anthropic": "anthropic", "responses": "responses"}.get(protocol, "error"), protocol_error="upstream_error",
                              **_upstream_error(payload), **metadata)
-    cache_metrics = _usage_cache_metrics(payload, protocol)
+    # Only the native terminal response owns usage. Earlier snapshots and
+    # envelope fields can be provisional, even when they contain plausible counts.
+    if event_type.startswith("response."):
+        terminal = event_type in {"response.completed", "response.incomplete", "response.failed"}
+        response = payload.get("response")
+        usage = response.get("usage") if terminal and isinstance(response, dict) else None
+        output_tokens = reported_token_count(usage.get("output_tokens")) if isinstance(usage, dict) else None
+        cache_metrics = cache_usage(usage, "responses") if usage is not None else None
+    else:
+        output_tokens = _usage_output_tokens(payload)
+        cache_metrics = _usage_cache_metrics(payload, protocol)
     input_tokens = cache_metrics.get("input_tokens") if cache_metrics else None
     usage = payload.get("usage")
     completion_details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
@@ -715,9 +666,14 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
     )
     choices = payload.get("choices") or []
     if choices:
+        if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                or choices[0].get("index", 0) != 0):
+            return _stream_event(response_format="chat_delta", protocol_error="protocol_error")
         choice = choices[0]
         delta = choice.get("delta") or {}
         message = choice.get("message") or {}
+        if not isinstance(delta, dict) or not isinstance(message, dict):
+            return _stream_event(response_format="chat_delta", protocol_error="protocol_error")
         content = (
             _text_value(delta.get("content"))
             or _text_value(message.get("content"))
@@ -732,6 +688,7 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
             content=content,
             reasoning=reasoning,
             finish_reason=str(choice.get("finish_reason") or ""),
+            refused=bool(delta.get("refusal") or message.get("refusal")),
             response_format=response_format,
             output_tokens=output_tokens,
             reasoning_tokens=chat_reasoning_tokens,
@@ -740,7 +697,6 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
             **metadata,
         )
 
-    event_type = str(payload.get("type") or "")
     if event_type == "ping":
         return _stream_event(heartbeat=True)
     if event_type == "message":
@@ -819,7 +775,6 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
         return _stream_event(
             content=_text_value(content_block.get("text")),
             reasoning=_text_value(content_block.get("thinking")),
-            finish_reason="stop" if event_type == "message_stop" else "",
             response_format="anthropic",
             output_tokens=output_tokens,
             input_tokens=input_tokens,
@@ -838,31 +793,19 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
         usage = response.get("usage") or {}
         details = usage.get("output_tokens_details") or {}
         token_count = lambda value: value if type(value) is int and value >= 0 else None
-        content = []
-        refused = False
-        if response.get("output") is not None and not isinstance(response["output"], list):
+        try:
+            content, refused = response_output(response)
+        except ValueError:
             return _stream_event(response_format="responses", protocol_error="protocol_error")
-        for item in response.get("output") or []:
-            if item.get("type") == "message":
-                if not isinstance(item.get("content"), list):
-                    return _stream_event(response_format="responses", protocol_error="protocol_error")
-                for part in item.get("content") or []:
-                    field = {"output_text": "text", "refusal": "refusal"}.get(part.get("type"))
-                    if field and not isinstance(part.get(field), str):
-                        return _stream_event(response_format="responses", protocol_error="protocol_error")
-                    if part.get("type") == "output_text":
-                        content.append(_text_value(part.get("text")))
-                    if part.get("type") == "refusal":
-                        content.append(_text_value(part.get("refusal")))
-                    refused = refused or part.get("type") == "refusal"
         return _stream_event(
             finish_reason=str(incomplete_details.get("reason") or status),
             response_format="responses",
             output_tokens=output_tokens,
             response_status=status,
-            protocol_error=("protocol_error" if status != event_type.removeprefix("response.") else
+            protocol_error=("protocol_error" if status != event_type.removeprefix("response.")
+                            or (status == "completed" and response.get("incomplete_details") is not None) else
                             "upstream_error" if response.get("error") or status == "failed" else ""),
-            final_content="".join(content) if isinstance(response.get("output"), list) else None,
+            final_content=content,
             refused=refused,
             input_tokens=input_tokens,
             reasoning_tokens=token_count(details.get("reasoning_tokens")),
@@ -1293,17 +1236,31 @@ async def _response_lines(response, on_raw):
 async def stream_events(response: httpx.Response, protocol: str, on_raw=None) -> AsyncIterator[dict[str, Any]]:
     if protocol not in {"responses", "gemini"}:
         async for line in _response_lines(response, on_raw):
-            parsed = parse_stream_line(line, protocol)
+            if line.strip().lstrip("\ufeff").removeprefix("data:").strip() == "[DONE]":
+                yield _stream_event(response_format="done")
+                continue
+            try:
+                parsed = parse_stream_line(line, protocol)
+            except (AttributeError, TypeError, KeyError, IndexError):
+                parsed = _stream_event(protocol_error="protocol_error")
             if parsed is not None:
                 yield parsed
         return
     data: list[str] = []
     size = 0
+    identity = ""
+    ended = done = False
+    closed_blocks = set()
+    event_name = ""
     async for line in _response_lines(response, on_raw):
         line = line.lstrip("\ufeff")
         if not line:
             if data:
-                if "\n".join(data) == "[DONE]":
+                if "\n".join(data).strip() == "[DONE]":
+                    if done:
+                        yield _stream_event(response_format=protocol, protocol_error="protocol_error")
+                    done = True
+                    event_name = ""
                     data, size = [], 0
                     continue
                 try:
@@ -1313,8 +1270,24 @@ async def stream_events(response: httpx.Response, protocol: str, on_raw=None) ->
                 if parsed is None or parsed["format"] != protocol:
                     yield _stream_event(response_format=protocol, protocol_error="protocol_error")
                 else:
+                    incoming = parsed.get("response_id", "") if protocol == "responses" else parsed["upstream_request_id"]
+                    key = parsed["block_key"]
+                    if (done or ended or key in closed_blocks):
+                        # Keep original bytes as technical evidence, never append
+                        # a late delta or completion to the displayed answer.
+                        parsed = _stream_event(response_format=protocol, protocol_error="protocol_error")
+                    elif (incoming is None or (incoming and identity and incoming != identity)
+                          or (protocol == "responses" and event_name not in {"", "message", parsed["wire_type"]})):
+                        parsed["protocol_error"] = "protocol_error"
+                    if parsed["block_content"] is not None:
+                        closed_blocks.add(key)
+                    identity = identity or incoming
+                    ended = ended or bool(parsed["response_status"])
                     yield parsed
+            event_name = ""
             data, size = [], 0
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
         elif line.startswith("data:"):
             data.append(line[5:].removeprefix(" "))
             size += len(line)
@@ -1377,7 +1350,8 @@ async def measure_side(
 ) -> None:
     if start_gate is not None:
         await start_gate.wait()
-    evidence = {"http_status": None, "upstream_error_code": "", "upstream_error_message": "", "upstream_error_truncated": False}
+    evidence = {"http_status": None, "upstream_error_code": "", "upstream_error_message": "",
+                "upstream_error_truncated": False}
     credentials = (config.api_key, *secrets)
     if config.protocol not in {"responses", "gemini"}:
         await _measure_side(side, config, question, queue, client, before_send, evidence, credentials)
@@ -1389,7 +1363,7 @@ async def measure_side(
     except asyncio.TimeoutError:
         protocol_label = "Gemini 原生" if config.protocol == "gemini" else "Responses"
         await queue.put({"type": "side_finished", "question_id": question["id"], "side": side,
-                         "ok": False, "status": "error", "transport_completed": False,
+                         "ok": False, "status": "error", "transport_completed": False, "protocol_completed": False,
                          "request_started_ms": started_ms,
                          **_request_metrics(config, build_payload(config, question)),
                          **evidence,
@@ -1432,9 +1406,12 @@ async def _measure_side(
     refused = False
     reasoning_tokens = input_tokens = None
     cache_metrics = _empty_cache_metrics()
+    cache_usage_conflict = False
     text_blocks: dict[tuple[int, int], str] = {}
     text_recovered = False
     anthropic_snapshot = None
+    done_seen = message_stop_seen = False
+    message_id = ""
     payload = build_payload(config, question)
     gemini_chat = config.protocol == "openai" and is_gemini_model(config.model)
     gemini_native = config.protocol == "gemini"
@@ -1447,13 +1424,13 @@ async def _measure_side(
             endpoint_url(config),
             headers=build_headers(config),
             json=payload,
-            follow_redirects=False if gemini_native else httpx.USE_CLIENT_DEFAULT,
+            follow_redirects=False,
         ) as response:
             evidence["http_status"] = response.status_code
             header_request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
             if header_request_id:
                 upstream_request_ids.add(header_request_id)
-            if response.status_code >= 400 or (gemini_native and 300 <= response.status_code < 400):
+            if response.status_code != 200:
                 error_body = ""
                 error_body_size = 0
                 async for value in response.aiter_text():
@@ -1479,6 +1456,27 @@ async def _measure_side(
                 if not parsed["recognized"]:
                     unrecognized = unrecognized or bool(parsed["raw"])
                     continue
+                if done_seen or message_stop_seen:
+                    protocol_error = protocol_error or "protocol_error"
+                if parsed["format"] == "done":
+                    done_seen = True
+                    continue
+                if parsed["format"] == "responses" and config.protocol != "responses":
+                    protocol_error = "protocol_error"
+                if parsed["format"] in {"chat_delta", "chat_message", "usage", "anthropic"}:
+                    incoming = parsed["upstream_request_id"]
+                    if message_id and incoming and message_id != incoming:
+                        protocol_error = "protocol_error"
+                    message_id = message_id or incoming
+                if parsed["format"] in {"chat_delta", "chat_message", "usage"}:
+                    if parsed["format"] != "usage" and (finish_reason or "anthropic" in response_formats):
+                        protocol_error = "protocol_error"
+                if parsed["format"] == "anthropic":
+                    if ({"chat_delta", "chat_message"} & response_formats
+                            or (finish_reason and parsed["wire_type"] not in {"message", "message_stop"})
+                            or (finish_reason and parsed["finish_reason"] and parsed["finish_reason"] != finish_reason)):
+                        protocol_error = "protocol_error"
+                    message_stop_seen = message_stop_seen or parsed["wire_type"] == "message_stop"
                 for field in ("upstream_error_code", "upstream_error_message"):
                     if parsed[field]:
                         safe = _evidence_text(scrub(parsed[field], capture.secrets))
@@ -1499,12 +1497,10 @@ async def _measure_side(
                         and parsed["finish_reason"] not in {"", "stop", anthropic_snapshot[2]}):
                     protocol_error = "protocol_error"
                     continue
-                if gemini_native and finish_reason and (
-                    parsed["content"] or parsed["reasoning"] or parsed["finish_reason"] not in {"", finish_reason}
-                ):
+                if gemini_native and finish_reason and (parsed["content"] or parsed["reasoning"] or parsed["finish_reason"]):
                     protocol_error = protocol_error or "protocol_error"
                     continue
-                if parsed["finish_reason"] and not (parsed["format"] == "anthropic" and parsed["finish_reason"] == "stop" and finish_reason):
+                if parsed["finish_reason"]:
                     finish_reason = parsed["finish_reason"]
                 if config.protocol == "responses" and response_status and (parsed["content"] or parsed["reasoning"] or parsed["block_content"] is not None):
                     protocol_error = "protocol_error"
@@ -1520,6 +1516,13 @@ async def _measure_side(
                     input_tokens = parsed["input_tokens"]
                 incoming_cache_metrics = parsed.get("cache_metrics")
                 if incoming_cache_metrics is not None:
+                    old, new = cache_metrics, incoming_cache_metrics
+                    if old["cache_status"] != "not_reported":
+                        cache_usage_conflict |= (
+                            "invalid" in (old["cache_status"], new["cache_status"])
+                            or old["input_tokens"] != new["input_tokens"]
+                            or (old["cache_status"] == new["cache_status"] == "reported" and old != new)
+                        )
                     if (cache_metrics["cache_status"] not in {"reported", "invalid"}
                             or incoming_cache_metrics["cache_status"] in {"reported", "invalid"}):
                         cache_metrics = incoming_cache_metrics
@@ -1646,14 +1649,12 @@ async def _measure_side(
 
         normalized_finish_reason = finish_reason.lower()
         truncated_reasons = {"length", "max_tokens", "max_output_tokens", "incomplete"}
-        gemini_chat_response = gemini_chat and bool({"chat_delta", "chat_message"} & response_formats)
+        chat_response = bool({"chat_delta", "chat_message"} & response_formats)
         if protocol_error:
             ok, status, error = False, protocol_error, ""
         elif config.protocol == "responses" and response_status not in {"completed", "incomplete"}:
             ok, status, error = False, "incomplete_stream", "未收到完整的 Responses 结束事件。"
-        elif ((config.protocol == "responses" or gemini_native) and refused) or (
-            (config.protocol == "responses" or gemini_chat_response) and normalized_finish_reason == "content_filter"
-        ):
+        elif refused or normalized_finish_reason in {"content_filter", "refusal"}:
             ok, status, error = False, "refused", "上游拒绝回答或内容过滤中止。"
         elif normalized_finish_reason in truncated_reasons:
             ok = False
@@ -1669,16 +1670,18 @@ async def _measure_side(
             ok, status, error = False, "protocol_error", "Gemini 原生流未以 STOP 正常结束。"
         elif gemini_native and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"
-        elif "anthropic" in response_formats and recognized_chars and not finish_reason:
+        elif "anthropic" in response_formats and (not finish_reason or (not message_stop_seen and anthropic_snapshot is None)):
             ok, status, error = False, "incomplete_stream", "未收到完整的 Anthropic 结束事件。"
+        elif "anthropic" in response_formats and normalized_finish_reason not in {"end_turn", "stop_sequence"}:
+            ok, status, error = False, "protocol_error", "Messages 未以正常文本结束原因终止。"
         elif "anthropic" in response_formats and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"
-        elif gemini_chat_response and recognized_chars and not normalized_finish_reason:
-            ok, status, error = False, "incomplete_stream", "未收到 Gemini 的结束原因。"
-        elif gemini_chat_response and normalized_finish_reason not in {"", "stop"}:
-            ok, status, error = False, "protocol_error", "Gemini 未以正常文本结束原因终止。"
-        elif gemini_chat_response and not answer.strip():
+        elif chat_response and normalized_finish_reason not in {"", "stop"}:
+            ok, status, error = False, "protocol_error", "Chat 未以正常文本结束原因终止。"
+        elif chat_response and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"
+        elif chat_response and (not normalized_finish_reason or ("chat_delta" in response_formats and not done_seen)):
+            ok, status, error = False, "incomplete_stream", "未收到完整的 Chat 结束信号。"
         elif unrecognized:
             ok = False
             status = "unrecognized"
@@ -1712,9 +1715,11 @@ async def _measure_side(
                 **request_metrics,
                 **evidence,
                 **({"reasoning_tokens": reasoning_tokens} if gemini_chat or gemini_native or config.protocol == "responses" else {}),
+                "protocol_completed": ok or (status == "empty" and bool(finish_reason)
+                    and ("chat_delta" not in response_formats or done_seen)),
+                "cache_usage_conflict": cache_usage_conflict,
                 **({"response_status": response_status,
-                    "text_recovered_from_completion": text_recovered,
-                    "protocol_completed": response_status == "completed" and not protocol_error}
+                    "text_recovered_from_completion": text_recovered}
                    if config.protocol == "responses" else {}),
                 **cache_metrics,
                 "tokens_per_second": tokens_per_second,
@@ -1744,6 +1749,7 @@ async def _measure_side(
                 "ok": False,
                 "status": "error",
                 "transport_completed": False,
+                "protocol_completed": False,
                 "answer_reviewed": False,
                 "answer_equivalent": None,
                 "request_started_ms": request_started_ms,

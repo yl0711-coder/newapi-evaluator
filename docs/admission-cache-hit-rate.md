@@ -21,7 +21,9 @@ Anthropic 的 `cache_creation_input_tokens` 是缓存写入，不计入命中 To
 
 ## 报告展示
 
-- 每个已观测请求的技术证据展示缓存命中 Token、缓存写入 Token、命中率分母、命中率、字段状态和口径。汇总样本限定为非预热（`round_role=evaluated`）、`cache_status=reported`、命中量有效且分母为正的已观测请求；字段有效不以 `ok=true` 为前提，失败请求若已采集到合法 usage 也可计入，业务失败状态不变。并非所有失败响应都能采集 usage；缺失字段及 `unknown` 未确认请求不补造缓存数据，也不按零命中计入。
+- 技术证据保留上游报告的命中、写入、分母、比率和字段状态。汇总仅计入正式轮正常完成且有正文的请求。还需满足 `cache_status=reported`、分母为正整数、命中与可选写入均合法且合计不超过分母。同端同题同轮的重复记录、用量冲突、拒答、截断、断流、失败和未确认请求均不计入。
+- `observed_requests` 是正式轮观测记录数，`reported_requests` 是实际计入数，`excluded_requests` 是有上报值但未通过上述检查的数量。仅有被排除的上报值时，汇总状态为 `excluded`，各比率保持 `null`。历史报告重新读取时会核对已有的结束原因、用量和回答。含回答列表的报告要求同端同题同轮有且仅有一份非空正文，题对编号不能冲突。旧的纯测量投影按保留字段检查，原始记录不回写。
+- Chat 流式文本需同时收到 `finish_reason=stop` 和 `[DONE]`，非流式完整消息需有正常结束原因。Messages 流需有 `end_turn` 或 `stop_sequence` 及 `message_stop`，兼容有结束原因的完整消息快照。Responses 只从终态的 `response.usage` 取数，前置事件的用量保留在技术原文中。响应 ID 冲突、重复终态和结束后的数据均会使本次结果失效。所有准入协议都拒绝 HTTP 跳转。
 - 概览和普通版报告按候选端、参照端分别展示；多题汇总使用输入 Token 加权，而不是简单平均每题百分比。首轮预热不计入汇总。
 - `difference` 是候选端命中率减去参照端命中率；任一端缺失时保持 `null`。
 - 报告同时提供请求级缓存复用率：上述汇总样本中 `cache_request_hit=true` 的请求数 / 上述汇总样本请求数；`cache_read=0` 明确表示该请求未命中，不是缺失。
@@ -37,3 +39,5 @@ Anthropic 的 `cache_creation_input_tokens` 是缓存写入，不计入命中 To
 每组 `candidate_sessions` / `reference_sessions` 按模式提交完整事件。事件需有不重复的会话标识 `session_id` 和响应标识 `response.id`（投影可用 `response_id`）。每个非首轮需给一条 `prefix_evidence`：`side`、从零开始的 `session_index` 与 `turn_index`、`response_id`、`previous_response_id`、前后请求的有序前缀片段及固定配置指纹。片段可用按相同规则计算的摘要，不需上传原文。固定配置指纹排除账号与地址，在对照端使用相同协议、模型、请求参数和采样条件。首轮不算续接；来源和采样过程仍需独立留证，评估器不会把上报数据当作供应商身份认证。
 
 需要参照的模式中，参照须达到普通档命中线并且没有异常零命中，固定账号模式仍不需要参照。参照明细 `reference_samples` 继续返回数组，数量另见 `reference_sample_count`。
+
+原生事件与投影同时提供时，两者的终态、标识和用量必须相符。原生事件带有 `output` 时，拒答、空正文和未完成的消息都不会纳入。会话、轮次、前后响应 ID 和固定配置必须连贯，前缀比对保留 JSON 类型和对象字段顺序。计划、观测和用量有效的续接数量分别由 `planned_continuations`、`observed_continuations` 和 `valid_continuations` 返回。`continuation_rate` 供诊断使用，证据齐全且参照合格时才返回 `admitted_continuation_rate`，否则该值为 `null` 且结论为「待复测」。
