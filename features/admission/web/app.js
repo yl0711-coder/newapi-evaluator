@@ -15,6 +15,7 @@ async function loadCacheAcceptance() {
   } catch (_) { $('cache-acceptance-status').textContent = '验收配置暂不可用'; }
 }
 loadCacheAcceptance();
+const reportSides = source => source?.summary?.single_side ? [source.summary.single_side] : Object.keys(names);
 const names = {candidate:'候选端', reference:'参照端'};
 const statusNames = {completed:'正常返回',truncated:'输出截断',unrecognized:'流格式不兼容',empty:'空响应',error:'请求异常',missing:'缺少数据',upstream_error:'上游生成失败',protocol_error:'流协议异常',incomplete_stream:'流未完整结束',incomplete_response:'回答未完成',refused:'上游拒答'};
 const reportStatus = {completed:'已完成',canceled:'已停止，未完成快照',failed:'未完成快照',running:'进行中快照'};
@@ -42,11 +43,12 @@ async function loadPrecheck() {
 }
 
 function jobDescription(job, jobs=[]) {
-  const state=job.state || job.status, head=jobs.find(item=>['queued','running','waiting_credentials'].includes(item.state || item.status));
+  const state=job.state || job.status, head=jobs.find(item=>!item.batch_id && ['queued','running','waiting_credentials'].includes(item.state || item.status));
   let text=job.cancel_requested && state==='running' ? '停止中，等待已发送请求关闭并保存结果' : jobStatus[state] || state;
-  if(state==='queued')text+=` · 排队第 ${job.queue_position} 位`;
-  if(state==='waiting_credentials' && job.queue_position===1)text+=` · 队首暂停，后续 ${jobs.filter(item=>['queued','waiting_credentials'].includes(item.state || item.status) && item.id!==job.id).length} 个任务等待；请补充原 Key 或取消本任务`;
-  else if(['queued','waiting_credentials'].includes(state) && head?.state==='waiting_credentials')text+=` · 等待队首 #${head.id}（${head.candidate?.name || '未记录渠道名称'}）补充原 Key`;
+  if(job.batch_id)text+=job.single_side ? ` · 批量准入 · 仅${names[job.single_side]}` : ' · 批量准入 · 双端';
+  else if(state==='queued')text+=` · 排队第 ${job.queue_position} 位`;
+  if(state==='waiting_credentials' && job.queue_position===1)text+=` · 队首暂停，后续 ${jobs.filter(item=>!item.batch_id && ['queued','waiting_credentials'].includes(item.state || item.status) && item.id!==job.id).length} 个任务等待；请补充原 Key 或取消本任务`;
+  else if(!job.batch_id && ['queued','waiting_credentials'].includes(state) && head?.state==='waiting_credentials')text+=` · 等待队首 #${head.id}（${head.candidate?.name || '未记录渠道名称'}）补充原 Key`;
   const p=job.progress;
   if(p)text+=`\n已确认 ${p.confirmed || 0} · 结果未知 ${p.unknown || 0}（不会重发） · 无需执行 ${p.not_needed || 0} · 尚未发送 ${p.not_sent || 0} · 发送中 ${p.sending || 0} / 共 ${p.total_steps} 步`;
   if(p?.current_steps?.length)text+=`\n当前${p.phase==='token' ? ' Token 专项' : '题目/轮次'}：${p.current_steps.map(step=>{const [number,question,side]=step.split(':');return number==='token' ? `${names[question]} · 第 ${Number(side)+1} 次对照` : `第 ${number} 轮 · ${question} · ${names[side]}`;}).join('、')}`;
@@ -201,6 +203,11 @@ function renderOverview() {
   $('overview-title').textContent=evidence.coverage_complete ? '本轮对照结论' : '已完成部分与当前证据';
   $('report-completion').textContent=evidence.coverage_complete ? `已完整覆盖 ${evidence.covered_pairs} / ${evidence.planned_pairs} 个评测题对。` : `当前为未完成快照，已覆盖 ${evidence.covered_pairs || 0} / ${evidence.planned_pairs || 0} 个评测题对；下载内容也仅代表当前进度。`;
   $('token-usage-conclusion').textContent = token?.label || (token ? 'Token 专项证据不足，实际计费待核实。' : '此报告尚无 Token 专项结果。');
+  if(summary.single_side){
+    $('overview-title').textContent=`${names[summary.single_side]}运行情况`;
+    $('report-completion').textContent=`已记录 ${evidence.covered_questions} / ${evidence.planned_questions} 道评测题。`;
+    $('token-usage-conclusion').textContent='本批仅测试单端，跳过双端 Token 专项。';
+  }
   $('token-usage-details').textContent = token ? JSON.stringify(token,null,2) : '尚无检测证据。';
   $('token-usage-evidence').hidden = !token;
   $('headline').textContent = summary.overall?.label || '证据不足，建议人工复核';
@@ -210,8 +217,8 @@ function renderOverview() {
     summaryCard('速度',summary.speed?.label || '速度证据不足'),
     summaryCard('稳定性',summary.stability?.label || '稳定性证据不足'),
     summaryCard('缓存命中率',cacheSummaryText(summary.cache)),
-    summaryCard('有效题对 / 计划',`${evidence.valid_pairs || 0} / ${evidence.planned_pairs || 0}`),
-    summaryCard('候选端独有异常',String(counts.candidate_only || 0)),
+    summary.single_side ? summaryCard('成功返回 / 计划',`${evidence[summary.single_side+'_ok']} / ${evidence.planned_questions}`) : summaryCard('有效题对 / 计划',`${evidence.valid_pairs || 0} / ${evidence.planned_pairs || 0}`),
+    summary.single_side ? summaryCard('异常',String(counts[summary.single_side+'_only'] || 0)) : summaryCard('候选端独有异常',String(counts.candidate_only || 0)),
     summaryCard('双端共同异常',String(counts.shared || 0)),
     summaryCard('测试轮次',`${evidence.test_rounds || report.rounds || 0} 轮（${evidence.warmup_rounds || 0} 轮预热）`),
     summaryCard('证据充分度',evidence.confidence || '低'),
@@ -221,7 +228,7 @@ function renderOverview() {
   if (injection) notes.push(`注入保真专项：${injection.reason}`);
   $('explanations').replaceChildren(...notes.map(text => Workbench.node('li',text)));
   const identity = summary.model_identity || {};
-  $('identity-summary').replaceChildren(...Object.keys(names).map(side => {
+  $('identity-summary').replaceChildren(...reportSides(report).map(side => {
     const item = identity[side] || {}, card = Workbench.node('div','','identity-card');
     const actual = item.actual_models?.length ? item.actual_models.join('、') : '上游未提供';
     card.append(Workbench.node('h3',`${names[side]} · ${report[side]?.name || '未记录渠道名称'} · ${item.label || '身份未验证'}`),Workbench.node('p',`请求模型：${item.requested_model || report[side]?.model || '-'}`),Workbench.node('p',`响应模型：${actual}`));
@@ -233,11 +240,11 @@ function renderPairs() {
   const pairs = (report.pairs || []).filter(pair => pair.round_role === 'evaluated');
   $('pair-summary').replaceChildren(...pairs.map(pair => {
     const row = Workbench.node('tr','','pair-row');
-    const difference = pair.attribution !== 'normal' || !['耗时接近','不可比较'].includes(pair.speed_label);
+    const difference = !['normal','candidate_ok','reference_ok'].includes(pair.attribution) || !['耗时接近','不可比较'].includes(pair.speed_label);
     row.dataset.attribution = pair.attribution; row.dataset.speed = pair.speed_label; row.dataset.difference = String(difference);
-    const both = pair.candidate_ok && pair.reference_ok ? '双端正常' : `候选：${statusNames[pair.candidate_status] || pair.candidate_status}；参照：${statusNames[pair.reference_status] || pair.reference_status}`;
+    const both = report.summary?.single_side ? pair.attribution_label : pair.candidate_ok && pair.reference_ok ? '双端正常' : `候选：${statusNames[pair.candidate_status] || pair.candidate_status}；参照：${statusNames[pair.reference_status] || pair.reference_status}`;
     const judgement = pair.attribution === 'normal' ? pair.speed_label : pair.attribution_label;
-    const ability = `人工查看（候选 ${pair.candidate_answer_chars} 字 / 参照 ${pair.reference_answer_chars} 字）`;
+    const ability = report.summary?.single_side ? `${names[report.summary.single_side]} ${pair[report.summary.single_side+'_answer_chars']} 字` : `人工查看（候选 ${pair.candidate_answer_chars} 字 / 参照 ${pair.reference_answer_chars} 字）`;
     for (const value of [`第 ${pair.round} 轮 · ${pair.title}`,both,ability,signedDuration(pair.first_answer_difference_ms),signedDuration(pair.total_difference_ms),pair.attribution_label,judgement]) {
       const cell = Workbench.node('td',value); if (value === judgement) cell.className = 'pair-judgement'; row.append(cell);
     }
@@ -263,15 +270,15 @@ function renderTechnicalEvidence() {
   const pairs = report.pairs || [];
   $('results').replaceChildren(...pairs.map(pair => {
     const card = Workbench.node('details','','panel evidence-card');
-    card.open = (pair.round_role === 'evaluated' && pair.attribution !== 'normal') || Object.keys(names).some(side => hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {}));
+    card.open = (pair.round_role === 'evaluated' && !['normal','candidate_ok','reference_ok'].includes(pair.attribution)) || reportSides(report).some(side => hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {}));
     const role = pair.round_role === 'warmup' ? '预热，不计入结论' : '有效评测';
     card.append(Workbench.node('summary',`第 ${pair.round} 轮 · ${pair.title} · ${role} · ${pair.attribution_label}`));
     const body = Workbench.node('div','','evidence-body'), question = questionFor(pair.question_id);
-    const selectedPrompt = responses.get(`${pair.round}:${pair.question_id}:candidate`)?.prompt || question.prompt;
+    const selectedPrompt = responses.get(`${pair.round}:${pair.question_id}:${report.summary?.single_side || 'candidate'}`)?.prompt || question.prompt;
     const promptBox = Workbench.node('details','','evidence-block');
     promptBox.append(Workbench.node('summary','查看题目'),Workbench.node('pre',selectedPrompt || '题目内容不可用'));
     const sides = Workbench.node('div','','two');
-    for (const side of Object.keys(names)) {
+    for (const side of reportSides(report)) {
       const key = `${pair.round}:${pair.question_id}:${side}`, response = responses.get(key) || {}, measurement = measurements.get(key) || {};
       const block = Workbench.node('section','','endpoint-evidence');
       block.dataset.side = side;
@@ -309,7 +316,7 @@ async function loadReportHistory() {
   root.replaceChildren(...history.map(item => {
     const card = Workbench.node('article','','run-card'), title = Workbench.node('h3',`${endpointText(item.candidate || {name:item.candidate_name,model:item.candidate_model})} 对比 ${endpointText(item.reference || {name:item.reference_name,model:item.reference_model})}`);
     const when = new Date(item.reported_at || item.created_at * 1000).toLocaleString('zh-CN',{hour12:false});
-    const facts = `${when} · ${reportStatus[item.status] || item.status}\n${item.overall_label || '旧版报告'}\n候选端独有异常：${item.candidate_only ?? '-'} · 共同异常：${item.shared ?? '-'} · 有效题对：${item.valid_pairs ?? '-'}`;
+    const facts = item.single ? `${when} · ${item.overall_label}` : `${when} · ${reportStatus[item.status] || item.status}\n${item.overall_label || '旧版报告'}\n候选端独有异常：${item.candidate_only ?? '-'} · 共同异常：${item.shared ?? '-'} · 有效题对：${item.valid_pairs ?? '-'}`;
     const actions = Workbench.node('div','','actions'), view = Workbench.node('button','查看报告','secondary'), download = Workbench.node('button','下载 JSON','secondary'), remove = Workbench.node('button','删除','secondary');
     for (const button of [view,download,remove]) button.type = 'button';
     view.addEventListener('click',async()=>{ try { selectedJobId = null; queueGeneration++; const generation=queueGeneration; const saved=await Workbench.api(`./api/reports/${item.id}`); if(generation!==queueGeneration)return; report=saved; $('stop').hidden=true; $('run-status').textContent=`历史报告 #${item.id} · ${endpointText(saved.candidate)} → ${endpointText(saved.reference)}`; renderReport(); $('report-panel').scrollIntoView({behavior:'smooth'}); } catch (error) { $('error').textContent = error.message; } });
@@ -330,15 +337,15 @@ function reportHtml(source, technical) {
   const injection = injectionSummary(summary);
   const explanations = [...(summary.explanations || [])];
   if (injection) explanations.push(`注入保真专项：${injection.reason}`);
-  const cards = [['能力',summary.ability?.label],['速度',summary.speed?.label],['稳定性',summary.stability?.label],['缓存命中率',cacheSummaryText(summary.cache)],['有效题对',`${evidence.valid_pairs || 0} / ${evidence.planned_pairs || 0}`],['候选端独有异常',counts.candidate_only || 0],['共同异常',counts.shared || 0],...(injection ? [['注入保真专项',injection.label]] : [])].map(([label,value])=>`<div class="card"><small>${escapeHtml(label)}</small><strong>${escapeHtml(value ?? '-')}</strong></div>`).join('');
-  const pairRows = (source.pairs || []).filter(pair=>pair.round_role==='evaluated').map(pair=>`<tr><td>${escapeHtml(`第 ${pair.round} 轮 · ${pair.title}`)}</td><td>${escapeHtml(pair.attribution_label)}</td><td>${escapeHtml(pair.speed_label)}</td><td>${escapeHtml('人工查看双方回答')}</td></tr>`).join('');
+  const cards = [['能力',summary.ability?.label],['速度',summary.speed?.label],['稳定性',summary.stability?.label],['缓存命中率',cacheSummaryText(summary.cache)],summary.single_side ? ['成功返回',`${evidence[summary.single_side+'_ok']} / ${evidence.planned_questions}`] : ['有效题对',`${evidence.valid_pairs || 0} / ${evidence.planned_pairs || 0}`],summary.single_side ? ['异常',counts[summary.single_side+'_only'] || 0] : ['候选端独有异常',counts.candidate_only || 0],['共同异常',counts.shared || 0],...(injection ? [['注入保真专项',injection.label]] : [])].map(([label,value])=>`<div class="card"><small>${escapeHtml(label)}</small><strong>${escapeHtml(value ?? '-')}</strong></div>`).join('');
+  const pairRows = (source.pairs || []).filter(pair=>pair.round_role==='evaluated').map(pair=>`<tr><td>${escapeHtml(`第 ${pair.round} 轮 · ${pair.title}`)}</td><td>${escapeHtml(pair.attribution_label)}</td><td>${escapeHtml(pair.speed_label)}</td><td>${escapeHtml(pair.ability_review || '人工查看双方回答')}</td></tr>`).join('');
   let details = '';
   const token = source.token_usage || summary.token_usage;
   const tokenSection = token ? `<h2>输入 Token 专项结论</h2><p>${escapeHtml(token.label || '证据不足，实际计费待核实。')}</p>${technical ? `<details><summary>Token 检测证据</summary><pre>${escapeHtml(JSON.stringify(token,null,2))}</pre></details>` : ''}` : '';
   if (technical) {
     const responses = new Map((source.responses || []).map(item=>[`${item.round}:${item.question_id}:${item.side}`,item]));
     const measurements = new Map((source.measurements || []).map(item=>[`${item.round}:${item.question_id}:${item.side}`,item]));
-    details = (source.pairs || []).map(pair=>`<details${Object.keys(names).some(side=>hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {})) ? ' open' : ''}><summary>${escapeHtml(`第 ${pair.round} 轮 · ${pair.title} · ${pair.round_role === 'warmup' ? '预热' : '有效评测'}`)}</summary><div class="two">${Object.keys(names).map(side=>{
+    details = (source.pairs || []).map(pair=>`<details${reportSides(source).some(side=>hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {})) ? ' open' : ''}><summary>${escapeHtml(`第 ${pair.round} 轮 · ${pair.title} · ${pair.round_role === 'warmup' ? '预热' : '有效评测'}`)}</summary><div class="two">${reportSides(source).map(side=>{
       const key = `${pair.round}:${pair.question_id}:${side}`, response = responses.get(key) || {}, measurement = measurements.get(key) || {};
       const speed = measurement.speed_data_valid ? measurement.tokens_per_second : `不可用${measurement.speed_invalid_reason ? `（${measurement.speed_invalid_reason}）` : ''}`;
       return `<section><h3>${escapeHtml(names[side] + " · " + endpointText(source[side]))}</h3><p class="endpoint-status">状态：${escapeHtml(responseStatus(measurement))}</p>${measurement.upstream_error_message ? `<p class="upstream-error-message">上游错误信息：${escapeHtml(measurement.upstream_error_message)}</p>` : ''}${measurement.upstream_error_truncated ? '<p class="notice upstream-error-truncated">上游错误字段超过保存预算，已截断。</p>' : ''}<h4>渠道原始响应</h4>${response.raw_response_truncated ? '<p class="notice raw-truncated">原始响应超过保存预算，仅保留开头和结尾，中间已省略（最多 16 KiB）。</p>' : ''}<pre class="raw-response-body">${preHtml(response.raw_response ?? '')}</pre><h4>最终回答原文</h4><pre class="answer-response-body">${preHtml(response.content ?? '')}</pre><h4>上游返回的推理内容</h4><pre>${escapeHtml(response.reasoning || '上游未提供独立推理字段')}</pre><p>首次可见输出：${escapeHtml(duration(measurement.ttft_ms))}；首次答案正文：${escapeHtml(duration(measurement.first_answer_ms))}；完整响应：${escapeHtml(duration(measurement.total_ms))}；Token/s：${escapeHtml(speed)}</p>${(['responses', 'gemini'].includes(measurement.request_protocol) ? [['实际输出 Token',measurement.output_tokens ?? '未提供'], ...generationMetrics(measurement)] : []).concat(cacheMetrics(measurement)).map(([label,value]) => `<p>${escapeHtml(label)}：${escapeHtml(value)}</p>`).join('')}${measurement.error ? `<details class="local-diagnostic"><summary>检测诊断（本地记录）</summary><pre>${escapeHtml(measurement.error)}</pre></details>` : ''}</section>`;
@@ -390,7 +397,7 @@ function renderQueue(jobs) {
     const state=job.state || job.status;
     item.title.textContent=`任务 #${job.id} · ${endpointText(job.candidate || {model:job.candidate_model || job.model})} → ${endpointText(job.reference)}`;
     item.facts.textContent=jobDescription(job,jobs);
-    item.cancel.textContent=`${state==='running' ? '停止运行' : '取消排队'} #${job.id} · ${job.candidate?.name || '未记录渠道名称'}`;
+    item.cancel.textContent=`${state==='running' ? '停止运行' : '取消排队'} #${job.id} · ${job[job.single_side || 'candidate']?.name || '未记录渠道名称'}`;
     item.cancel.hidden=['completed','succeeded','failed','cancelled','canceled'].includes(state);
     item.credentials.hidden=!(job.needs_credentials || state==='waiting_credentials');
     if(root.children[positionIndex]!==item.card)root.insertBefore(item.card,root.children[positionIndex] || null);
@@ -411,7 +418,7 @@ async function loadSelectedJob(jobs=[]) {
   if(generation!==queueGeneration || id!==selectedJobId)return;
   const state=job.state || job.status;
   $('run-status').textContent=`任务 #${id} · ${endpointText(job.candidate)} → ${endpointText(job.reference)}\n${jobDescription(job,jobs)}`;
-  $('stop').textContent=`${state==='running' ? '停止运行' : '取消排队'} #${id} · ${job.candidate?.name || '未记录渠道名称'}`;
+  $('stop').textContent=`${state==='running' ? '停止运行' : '取消排队'} #${id} · ${job[job.single_side || 'candidate']?.name || '未记录渠道名称'}`;
   $('stop').dataset.jobId=String(id);
   $('stop').hidden=['completed','succeeded','failed','cancelled','canceled'].includes(state);
   if(job.report){report=job.report; if(job.report_id)report.id=job.report_id; if(JSON.stringify(report)!==renderedReport)renderReport();}

@@ -126,6 +126,16 @@ def build_pairs(report: dict[str, Any]) -> list[dict[str, Any]]:
         source = candidate or reference or {}
         round_role = str(source.get("round_role") or ("warmup" if report.get("warmup_rounds") and round_number <= int(report["warmup_rounds"]) else "evaluated"))
         attribution, attribution_label = _attribution(candidate, reference)
+        single = report.get("single_side")
+        if single:
+            observation = candidate if single == "candidate" else reference
+            name = "候选端" if single == "candidate" else "参照端"
+            if not observation or observation.get("status") == "unknown":
+                attribution, attribution_label = "unknown", name + "结果未知"
+            elif observation.get("ok"):
+                attribution, attribution_label = single + "_ok", name + "正常"
+            else:
+                attribution, attribution_label = single, name + "异常"
         candidate_length, reference_length = _answer_lengths(responses, round_number, question_id)
         started = [_number(item.get("request_started_ms")) if item else None for item in (candidate, reference)]
         start_skew = round(abs(started[0] - started[1])) if all(value is not None for value in started) else None
@@ -146,7 +156,7 @@ def build_pairs(report: dict[str, Any]) -> list[dict[str, Any]]:
             else:
                 speed_label = "耗时接近"
         question = question_lookup.get(question_id, {})
-        candidate_response = responses.get((round_number, question_id, "candidate"), {})
+        selected_response = responses.get((round_number, question_id, single or "candidate"), {})
         pair_id = str(source.get("pair_id") or f"{report.get('run_id', 'legacy')}:{round_number}:{question_id}")
         pairs.append(
             {
@@ -156,11 +166,11 @@ def build_pairs(report: dict[str, Any]) -> list[dict[str, Any]]:
                 "question_id": question_id,
                 "title": question.get("title") or question_id,
                 "difficulty": question.get("difficulty") or "unknown",
-                "variant_id": candidate_response.get("variant_id") or "original",
+                "variant_id": selected_response.get("variant_id") or "original",
                 "candidate_ok": bool(candidate and candidate.get("ok")),
                 "reference_ok": bool(reference and reference.get("ok")),
-                "candidate_status": str(candidate.get("status") or "missing") if candidate else "missing",
-                "reference_status": str(reference.get("status") or "missing") if reference else "missing",
+                "candidate_status": str(candidate.get("status") or "missing") if candidate else ("not_requested" if single == "reference" else "missing"),
+                "reference_status": str(reference.get("status") or "missing") if reference else ("not_requested" if single == "candidate" else "missing"),
                 "attribution": attribution,
                 "attribution_label": attribution_label,
                 "first_answer_difference_ms": _difference(
@@ -178,7 +188,7 @@ def build_pairs(report: dict[str, Any]) -> list[dict[str, Any]]:
                 "candidate_answer_chars": candidate_length,
                 "reference_answer_chars": reference_length,
                 "answer_length_ratio": _ratio(candidate_length, reference_length),
-                "ability_review": "人工查看双方原始回答",
+                "ability_review": "人工查看" + name + "回答" if single else "人工查看双方原始回答",
             }
         )
     return pairs
@@ -498,6 +508,42 @@ def build_summary(report: dict[str, Any], pairs: list[dict[str, Any]]) -> dict[s
     }
 
 
+def batch_metrics(report, side):
+    measured = [m for m in report.get("measurements", []) if m.get("side") == side
+                and m.get("round", 0) > report.get("warmup_rounds", 0)]
+    keys = ("round", "question_id", "status", "ok", "total_ms", "first_answer_ms", "error_category")
+    return {"planned": len(report["questions"]) * (report["rounds"] - report["warmup_rounds"]),
+            "observed": len(measured), "ok": sum(m.get("ok") is True for m in measured),
+            "questions": [{key: m[key] for key in keys if key in m} for m in measured]}
+
+
+def single_summary(report, pairs):
+    side = report["single_side"]
+    name = "候选端" if side == "candidate" else "参照端"
+    metrics = batch_metrics(report, side)
+    covered, planned, ok = metrics["observed"], metrics["planned"], metrics["ok"]
+    complete = bool(planned and covered == planned and report.get("status") == "completed")
+    counts = Counter(pair["attribution"] for pair in pairs if pair["round_role"] == "evaluated")
+    label = f"仅{name} · 成功返回 {ok} / {planned} 题"
+    if not complete:
+        label += "（未完成）"
+    return {
+        "single_side": side, "overall": {"status": side + "_only" if complete else "insufficient", "label": label},
+        "ability": {"status": "manual", "label": "人工查看逐题回答"},
+        "speed": {"status": "not_applicable", "label": "未做双端对比"},
+        "stability": {"status": "observed", "label": f"异常 {counts[side]} 题，未知 {counts['unknown']} 题"},
+        "counts": {"candidate_only": counts["candidate"], "unknown": counts["unknown"],
+                   "reference_only": counts["reference"], "shared": 0, "both_normal": 0, "separate": 0},
+        "evidence": {"planned_pairs": 0, "covered_pairs": 0, "valid_pairs": 0, "coverage_complete": complete,
+                     side + "_ok": ok, "planned_questions": planned, "covered_questions": covered,
+                     "test_rounds": report["rounds"], "warmup_rounds": report["warmup_rounds"]},
+        "model_identity": {side: _identity(report[side], [m for m in report["measurements"]
+                                         if m.get("round_role") == "evaluated"])},
+        "cache": build_cache_summary(report),
+        "explanations": ["仅发送单端请求，跳过双端 Token 专项。成功返回不代表答案正确。"],
+    }
+
+
 def finalize_report(report: dict[str, Any]) -> dict[str, Any]:
     result = dict(report)
     for side in SIDES:
@@ -505,7 +551,7 @@ def finalize_report(report: dict[str, Any]) -> dict[str, Any]:
     result.setdefault("warmup_rounds", 0)
     pairs = build_pairs(result)
     result["pairs"] = pairs
-    result["summary"] = build_summary(result, pairs)
+    result["summary"] = single_summary(result, pairs) if result.get("single_side") else build_summary(result, pairs)
     return result
 
 

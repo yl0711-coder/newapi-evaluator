@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -34,8 +35,11 @@ class AdmissionManager:
         self._credentials: dict[int, str] = {}
         self._wake = asyncio.Event()
         self._consumer = None
-        self._active = None
-        self._active_id = None
+        self._active = {}
+        self._batch_active = set()
+        self.batch_limit = int(os.getenv("EVAL_ADMISSION_BATCH_LIMIT", "0"))
+        if self.batch_limit < 0:
+            raise ValueError("批量并发上限不能为负")
         self._lock = None
         self._closing = False
 
@@ -55,7 +59,9 @@ class AdmissionManager:
                 if job["state"] not in TERMINAL:
                     try:
                         self._verify_contract(job["configuration"])
-                    except (Conflict, KeyError, ValueError):
+                        if job["configuration"].get("batch") and job["state"] == "waiting_credentials":
+                            self.supply(job["id"], self._batch_target(job["configuration"])["api_key"])
+                    except (RegistryError, KeyError, ValueError):
                         self.store.reject_contract(job["id"])
             self._closing = False
             self._consumer = asyncio.create_task(self._consume())
@@ -67,11 +73,13 @@ class AdmissionManager:
     async def stop(self):
         self._closing = True
         self._wake.set()
-        if self._active is not None:
-            self._active.cancel()
+        for worker in self._active.values():
+            worker.cancel()
         if self._consumer is not None:
             await asyncio.gather(self._consumer, return_exceptions=True)
             self._consumer = None
+        await asyncio.gather(*self._active.values(), return_exceptions=True)
+        self._active.clear()
         self._credentials.clear()
         if self.store.path.exists():
             self.store.recover()
@@ -79,7 +87,21 @@ class AdmissionManager:
             self._lock.__exit__(None, None, None)
             self._lock = None
 
+    def _batch_target(self, configuration):
+        batch = configuration["batch"]
+        target = self.registry.resolve(batch["channel_id"], require_online=batch["require_online"])
+        side = batch["single_side"] or "candidate"
+        if self.registry.connection_fingerprint(target) != configuration[side + "_identity"]:
+            raise Conflict("目标渠道连接已改变，请重新创建批次")
+        return target
+
     def _reference(self, configuration):
+        if batch := configuration.get("batch"):
+            target = self._batch_target(configuration)
+            if batch["single_side"] == "candidate":
+                return {**configuration["reference"], "api_key": "unused-placeholder"}
+            if batch["single_side"] == "reference":
+                return {**configuration["reference"], "api_key": target["api_key"]}
         selection = configuration["reference"]
         channel = self.registry.resolve(selection["channel_id"])
         if self.registry.connection_fingerprint(channel) != configuration["reference_identity"]:
@@ -125,7 +147,7 @@ class AdmissionManager:
         return {"snapshot": binding["resolved"].snapshot, "revision": binding["revision"],
                 "thresholds": binding["thresholds"], "condition_hash": binding["condition_hash"]}
 
-    async def enqueue(self, body, *, idempotency_key=None):
+    async def enqueue(self, body, *, idempotency_key=None, batch=None):
         if body.candidate.model != body.reference.model:
             raise RegistryError("成对测试要求候选端与参照端使用相同的请求模型名")
         candidate = normalize({"base_url": body.candidate.base_url, "api_key": body.candidate.api_key.get_secret_value()})
@@ -144,6 +166,15 @@ class AdmissionManager:
             "candidate_identity": self.registry.connection_fingerprint(candidate),
             "reference_identity": self.registry.connection_fingerprint(channel),
         }
+        single = batch and batch["single_side"]
+        if single:
+            inactive = "reference" if single == "candidate" else "candidate"
+            configuration[inactive] = {"base_url": "https://placeholder.invalid/v1", "name": "占位（不发送）",
+                                       "model": body.candidate.model, "protocol": body.candidate.protocol}
+            configuration[inactive + "_identity"] = None
+        if batch:
+            configuration["batch"] = batch
+            configuration[single or "candidate"]["channel_id"] = batch["channel_id"]
         for endpoint in (configuration["candidate"], configuration["reference"]):
             if endpoint["protocol"] == "gemini":
                 try:
@@ -151,7 +182,7 @@ class AdmissionManager:
                 except ValueError as exc:
                     raise RegistryError(str(exc)) from None
         token_supported = engine.supports_token_check(body.candidate.protocol, body.reference.protocol)
-        token_enabled = token_supported and self.token_check is not None
+        token_enabled = not single and token_supported and self.token_check is not None
         if token_enabled:
             try:
                 binding = self._trusted_reference(body.reference.model, body.reference.protocol)
@@ -165,7 +196,7 @@ class AdmissionManager:
                for side in ("candidate", "reference")}}
         digest = hashlib.sha256(json.dumps(identity_configuration, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         budget = self.budget_seconds or min(86400, 300 * (len(engine.questions_for(body.injection_probe)) * body.rounds + 2))
-        task = self.store.queue.enqueue(storage.JOB_TYPE, {"run_id": run_id, "configuration_digest": digest},
+        task = self.store.queue.enqueue(storage.BATCH_TYPE if batch else storage.JOB_TYPE, {"run_id": run_id, "configuration_digest": digest},
                                         idempotency_key="admission:" + identity, budget_seconds=budget)
         try:
             existing = self.store.get(task["id"])
@@ -182,13 +213,19 @@ class AdmissionManager:
             }
             steps = [f"{number}:{question['id']}:{side}" for number in range(1, body.rounds + 1)
                      for question in engine.questions_for(body.injection_probe) for side in ("candidate", "reference")]
+            if batch:
+                report["batch_id"] = batch["id"]
+                report["single_side"] = single
+            if single:
+                report["reference"] = configuration["reference"]
+                steps = [step for step in steps if step.endswith(":" + single)]
             if token_enabled:
                 steps += [f"token:{side}:{pair_index}" for pair_index in (0, 1) for side in ("candidate", "reference")]
-            if not token_supported:
+            if not token_supported and not single:
                 from features.token_usage.domain import empty_result
                 report["token_usage"] = {**empty_result("gemini_native", source="admission"), "label": GEMINI_TOKEN_LABEL}
             self.store.create(task["id"], scrub(configuration, secrets), scrub(report, secrets), steps)
-            if self.on_submit is not None:
+            if not batch and self.on_submit is not None:
                 self.on_submit(candidate["base_url"], body.candidate.model)
         else:
             if existing["state"] in TERMINAL:
@@ -202,6 +239,8 @@ class AdmissionManager:
         job = self.store.get(task_id)
         counts = {state: sum(value == state for value in job["steps"].values()) for state in ("not_sent", "sending", "confirmed", "unknown", "not_needed")}
         result = {key: job[key] for key in ("id", "state", "created_at", "updated_at", "started_at", "finished_at", "cancel_requested", "queue_position", "report_id", "error")}
+        if batch := job["configuration"].get("batch"):
+            result.update(batch_id=batch["id"], single_side=batch["single_side"], queue_position=None)
         result.update(status=job["state"], needs_credentials=job["state"] == "waiting_credentials",
                       model=job["configuration"]["candidate"]["model"], candidate_model=job["configuration"]["candidate"]["model"],
                       progress={"total_steps": len(job["steps"]), **counts, "completed_steps": counts["confirmed"] + counts["unknown"] + counts["not_needed"]})
@@ -222,8 +261,9 @@ class AdmissionManager:
         job = self.store.get(task_id)
         if job["state"] != "waiting_credentials":
             raise Conflict("任务当前不能补充凭据")
-        clean = normalize({"base_url": job["configuration"]["candidate"]["base_url"], "api_key": api_key})
-        if self.registry.connection_fingerprint(clean) != job["configuration"]["candidate_identity"]:
+        side = job["configuration"].get("batch", {}).get("single_side") or "candidate"
+        clean = normalize({"base_url": job["configuration"][side]["base_url"], "api_key": api_key})
+        if self.registry.connection_fingerprint(clean) != job["configuration"][side + "_identity"]:
             raise Conflict("候选凭据与原任务不一致，请提供同一 Key 或重新创建任务")
         self._reference(job["configuration"])
         self._verify_contract(job["configuration"])
@@ -242,9 +282,14 @@ class AdmissionManager:
             report["status"] = "canceled"
             self.store.finish(task_id, report, "cancelled")
             self._credentials.pop(task_id, None)
-        elif self._active_id == task_id and self._active is not None:
-            self._active.cancel()
-            await asyncio.gather(self._active, return_exceptions=True)
+        elif worker := self._active.get(task_id):
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            if self.store.get(task_id)["state"] == "running":
+                # A task cancelled before its coroutine starts cannot run its cleanup.
+                report = job["report"]
+                report["status"] = "canceled"
+                self.store.finish(task_id, report, "cancelled")
         self._wake.set()
         return self.public(task_id)
 
@@ -267,21 +312,36 @@ class AdmissionManager:
                 return
             await asyncio.sleep(.05)
 
+    def _dispatch(self, task_id, *, batch=False):
+        if batch:
+            self._batch_active.add(task_id)
+        def finished(worker):
+            self._batch_active.discard(task_id)
+            self._active.pop(task_id, None)
+            self._credentials.pop(task_id, None)
+            self._wake.set()
+            if not worker.cancelled():
+                worker.result()
+
+        worker = asyncio.create_task(self._execute(task_id))
+        self._active[task_id] = worker
+        worker.add_done_callback(finished)
+
     async def _consume(self):
         while not self._closing:
             self._wake.clear()
             task = self.store.queue.claim_next(task_type=storage.JOB_TYPE, serial=True)
-            if task is None:
-                try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=.2)
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            self._active_id = task["id"]
-            self._active = asyncio.create_task(self._execute(task["id"]))
-            await asyncio.gather(self._active, return_exceptions=True)
-            self._credentials.pop(task["id"], None)
-            self._active = self._active_id = None
+            if task:
+                self._dispatch(task["id"])
+            while not self.batch_limit or len(self._batch_active) < self.batch_limit:
+                task_id = self.store.claim_batch()
+                if task_id is None:
+                    break
+                self._dispatch(task_id, batch=True)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=.5)
+            except asyncio.TimeoutError:
+                pass
 
     async def _execute(self, task_id):
         job = self.store.get(task_id)
@@ -292,9 +352,9 @@ class AdmissionManager:
             self._verify_contract(configuration)
             key = self._credentials.get(task_id)
             if key is None:
-                self.store.recover()
-                return
-            candidate = {**configuration["candidate"], "api_key": key}
+                raise Conflict("缺少本次任务的候选凭据")
+            candidate = {**configuration["candidate"],
+                         "api_key": "unused-placeholder" if report.get("single_side") == "reference" else key}
             reference = self._reference(configuration)
             run = engine.CompareRequest(candidate=engine.EndpointConfig(**candidate), reference=engine.EndpointConfig(**reference), rounds=configuration["rounds"])
             redactor = EventRedactor([key, reference["api_key"]])
@@ -330,21 +390,23 @@ class AdmissionManager:
         timeout = httpx.Timeout(connect=20, read=240, write=20, pool=20)
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False,
                                     transport=self.transport or guarded_transport()) as client:
-            if (self.token_check is not None and engine.supports_token_check(run.candidate.protocol, run.reference.protocol)
+            if (not report.get("single_side") and self.token_check is not None and engine.supports_token_check(run.candidate.protocol, run.reference.protocol)
                     and "token:complete" not in self.store.get(task_id)["step_results"]):
                 await self._run_token_check(task_id, run, client, report, redactor)
             questions = engine.questions_for(job["configuration"].get("injection_probe", False))
+            sides = (report["single_side"],) if report.get("single_side") else ("candidate", "reference")
+            seed = report.get("batch_id", report["run_id"])
             for number in range(1, run.rounds + 1):
                 for index, question in enumerate(questions, 1):
                     if self.store.queue.request_cancelled(task_id):
                         raise asyncio.CancelledError
-                    selected = engine.select_question_variant(question, f"{report['run_id']}:{number}")
+                    selected = engine.select_question_variant(question, f"{seed}:{number}")
                     pair_id = f"{report['run_id']}:{number}:{selected['id']}"
                     metadata = {"round": number, "pair_id": pair_id, "round_role": "warmup" if number <= report["warmup_rounds"] else "evaluated",
                                 "variant_id": selected.get("variant_id", "original")}
                     steps = self.store.get(task_id)["steps"]
-                    pending = [side for side in ("candidate", "reference") if steps[f"{number}:{question['id']}:{side}"] == "not_sent"]
-                    for side in ("candidate", "reference"):
+                    pending = [side for side in sides if steps[f"{number}:{question['id']}:{side}"] == "not_sent"]
+                    for side in sides:
                         if steps[f"{number}:{question['id']}:{side}"] == "unknown":
                             self._record(task_id, report, {"type": "side_finished", "question_id": question["id"], "side": side,
                                          "ok": False, "status": "unknown", "error_category": "unknown", "error": "上次请求已发送但结果未确认，未重放", **metadata})
@@ -413,7 +475,7 @@ class AdmissionManager:
 
     def _record(self, task_id, report, event, *, step_id=None):
         if event["type"] == "question_started":
-            for side in ("candidate", "reference"):
+            for side in ((report["single_side"],) if report.get("single_side") else ("candidate", "reference")):
                 identity = (event["round"], event["question_id"], side)
                 if not any((row["round"], row["question_id"], row["side"]) == identity for row in report["responses"]):
                     report["responses"].append({**{key: event[key] for key in ("round", "question_id", "prompt", "pair_id", "round_role", "variant_id")}, "side": side, "content": "", "reasoning": "", "raw_response": "", "raw_response_truncated": False})

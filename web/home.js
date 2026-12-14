@@ -2,6 +2,11 @@
   const data = await Workbench.ready;
   const {channels} = await Workbench.api('/api/registry/channels');
   document.querySelector('#channel-count').textContent = `${channels.length} 条连接记录 · ${channels.filter(x => x.status === 'online').length} 条已标记上线`;
+  if (data.mode === 'all') {
+    const link = Workbench.node('a', 'AI 接口 · OpenAPI', 'button');
+    link.href = '/api/ai/v1/openapi.json';
+    document.querySelector('#features').before(link);
+  }
   const descriptions = {
     'token-usage':'配置可信双端参照，每半小时检查输入 Token 用量；查看结论、主动复测及 Monitor 结果事件。',
     'integrity':'手动 HLwY / KBF 异步复核、官方账号白名单证据分析；结果仅作行为线索。',

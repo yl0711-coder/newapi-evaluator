@@ -121,6 +121,8 @@ def _summary(row: sqlite3.Row) -> dict[str, Any]:
             counts = summary.get("counts", {}) if isinstance(summary, dict) else {}
             evidence = summary.get("evidence", {}) if isinstance(summary, dict) else {}
             result.update(
+                single=report.get("single_side"),
+                candidate_ok=evidence.get("candidate_ok"),
                 overall_label=summary.get("overall", {}).get("label", "") if isinstance(summary, dict) else "",
                 candidate_only=int(counts.get("candidate_only") or 0),
                 shared=int(counts.get("shared") or 0),
@@ -335,8 +337,17 @@ def fail_feishu_delivery(entry_id: int, message: str) -> dict[str, Any]:
 
 
 JOB_TYPE = "admission:compare"
+BATCH_TYPE = "admission:batch"
 MAX_JOB_EVENTS = 2048
 JOB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS admission_batches (
+  id TEXT PRIMARY KEY, digest TEXT NOT NULL, channel_ids TEXT NOT NULL,
+  concurrency INTEGER NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admission_batch_items (
+  batch_id TEXT NOT NULL, channel_id INTEGER NOT NULL, task_id INTEGER UNIQUE,
+  metrics TEXT, PRIMARY KEY(batch_id,channel_id)
+);
 CREATE TABLE IF NOT EXISTS admission_jobs (
   task_id INTEGER PRIMARY KEY,
   configuration_json TEXT NOT NULL,
@@ -416,19 +427,75 @@ class JobStore:
             conn.execute("INSERT OR IGNORE INTO admission_jobs(task_id,configuration_json,report_json,remaining_seconds,updated_at) VALUES(?,?,?,?,?)",
                          (task_id, json.dumps(configuration, ensure_ascii=False), self._encode(report),
                           self.queue.get(task_id)["budget_seconds"], time.time()))
+            if batch := configuration.get("batch"):
+                conn.execute("INSERT INTO admission_batch_items(batch_id,channel_id,task_id) VALUES(?,?,?)",
+                             (batch["id"], batch["channel_id"], task_id))
             conn.executemany("INSERT OR IGNORE INTO admission_steps(task_id,step_id,state) VALUES(?,?,'not_sent')",
                              [(task_id, step) for step in steps])
 
+    def reserve_batch(self, batch_id, digest, channel_ids, concurrency):
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT OR IGNORE INTO admission_batches VALUES(?,?,?,?,?)",
+                         (batch_id, digest, json.dumps(channel_ids), concurrency, time.time()))
+            row = conn.execute("SELECT * FROM admission_batches WHERE id=?", (batch_id,)).fetchone()
+            if row["digest"] != digest:
+                raise Conflict("批次已使用不同参数")
+            return json.loads(row["channel_ids"])
+
+    def reject_batch_channel(self, batch_id, channel_id):
+        with self.connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO admission_batch_items(batch_id,channel_id) VALUES(?,?)",
+                         (batch_id, channel_id))
+
+    def seal_batch(self, batch_id):
+        # A previous process may have stopped between reservation and the last enqueue.
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT channel_ids FROM admission_batches WHERE id=?", (batch_id,)).fetchone()
+            if not row:
+                raise KeyError("批次不存在")
+            conn.executemany("INSERT OR IGNORE INTO admission_batch_items(batch_id,channel_id) VALUES(?,?)",
+                             [(batch_id, key) for key in json.loads(row[0])])
+
+    def batch(self, batch_id):
+        with self.connect() as conn:
+            batch = conn.execute("SELECT * FROM admission_batches WHERE id=?", (batch_id,)).fetchone()
+            if not batch:
+                raise KeyError("批次不存在")
+            rows = conn.execute("""SELECT i.channel_id,i.task_id,i.metrics,COALESCE(t.state,'rejected') AS state,j.report_id
+                FROM admission_batch_items i LEFT JOIN eval_workflow_tasks t ON t.id=i.task_id
+                LEFT JOIN admission_jobs j ON j.task_id=t.id WHERE batch_id=? ORDER BY t.id""", (batch_id,)).fetchall()
+        return {"batch_id": batch_id, "concurrency": batch["concurrency"],
+                "channel_ids": json.loads(batch["channel_ids"]),
+                "items": [{**dict(row), "metrics": json.loads(row["metrics"] or "null")} for row in rows]}
+
+    def claim_batch(self):
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""SELECT t.id FROM eval_workflow_tasks t
+                JOIN admission_batch_items i ON i.task_id=t.id JOIN admission_batches b ON b.id=i.batch_id
+                WHERE t.task_type=? AND t.state='queued' AND
+                (SELECT count(*) FROM admission_batch_items x JOIN eval_workflow_tasks a ON a.id=x.task_id
+                 WHERE x.batch_id=b.id AND a.state='running') < b.concurrency
+                ORDER BY t.created_at,t.id LIMIT 1""", (BATCH_TYPE,)).fetchone()
+            if row is None:
+                return None
+            now = time.time()
+            conn.execute("UPDATE eval_workflow_tasks SET state='running',attempts=attempts+1,started_at=?,updated_at=? WHERE id=?",
+                         (now, now, row["id"]))
+            return row["id"]
+
     def get(self, task_id):
         task = self.queue.get(task_id)
-        if task["task_type"] != JOB_TYPE:
+        if task["task_type"] not in (JOB_TYPE, BATCH_TYPE):
             raise KeyError("准入任务不存在")
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM admission_jobs WHERE task_id=?", (task_id,)).fetchone()
             steps = conn.execute("SELECT step_id,state FROM admission_steps WHERE task_id=?", (task_id,)).fetchall()
             results = conn.execute("SELECT step_id,result_json FROM admission_step_results WHERE task_id=?", (task_id,)).fetchall()
             position = conn.execute("SELECT COUNT(*) FROM eval_workflow_tasks WHERE task_type=? AND state IN ('queued','running','waiting_credentials') AND (created_at<? OR (created_at=? AND id<=?))",
-                                    (JOB_TYPE, task["created_at"], task["created_at"], task_id)).fetchone()[0]
+                                    (task["task_type"], task["created_at"], task["created_at"], task_id)).fetchone()[0]
         if row is None:
             raise KeyError("准入任务快照不存在")
         return {**task, "configuration": json.loads(row["configuration_json"]),
@@ -492,7 +559,7 @@ class JobStore:
         now = time.time()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute("SELECT t.id,t.cancel_requested,j.report_json,j.execution_deadline,j.remaining_seconds FROM eval_workflow_tasks t JOIN admission_jobs j ON t.id=j.task_id WHERE t.task_type=? AND (t.state IN ('running','queued','waiting_credentials') OR (t.state='cancelled' AND j.report_id IS NULL))", (JOB_TYPE,)).fetchall()
+            rows = conn.execute("SELECT t.id,t.cancel_requested,j.report_json,j.execution_deadline,j.remaining_seconds FROM eval_workflow_tasks t JOIN admission_jobs j ON t.id=j.task_id WHERE t.task_type IN (?,?) AND (t.state IN ('running','queued','waiting_credentials') OR (t.state='cancelled' AND j.report_id IS NULL))", (JOB_TYPE, BATCH_TYPE)).fetchall()
             for row in rows:
                 remaining = min(row["remaining_seconds"], max(0, row["execution_deadline"] - now)) if row["execution_deadline"] is not None else row["remaining_seconds"]
                 conn.execute("UPDATE admission_jobs SET remaining_seconds=?,execution_deadline=NULL WHERE task_id=?", (remaining, row["id"]))
@@ -505,13 +572,13 @@ class JobStore:
                 conn.execute("UPDATE eval_workflow_tasks SET state='waiting_credentials',updated_at=? WHERE id=?", (now, row["id"]))
                 self._event(conn, row["id"], {"type": "credentials_required", "reason": "process_restarted"})
             # A process can end between queue creation and the credential-free snapshot write.
-            conn.execute("UPDATE eval_workflow_tasks SET state='failed',error='任务创建未完成',updated_at=?,finished_at=? WHERE task_type=? AND state IN ('queued','running','waiting_credentials') AND id NOT IN (SELECT task_id FROM admission_jobs)", (now, now, JOB_TYPE))
+            conn.execute("UPDATE eval_workflow_tasks SET state='failed',error='任务创建未完成',updated_at=?,finished_at=? WHERE task_type IN (?,?) AND state IN ('queued','running','waiting_credentials') AND id NOT IN (SELECT task_id FROM admission_jobs)", (now, now, JOB_TYPE, BATCH_TYPE))
         return len(rows)
 
     def supply(self, task_id):
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            changed = conn.execute("UPDATE eval_workflow_tasks SET state='queued',updated_at=? WHERE id=? AND task_type=? AND state='waiting_credentials' AND cancel_requested=0", (time.time(), task_id, JOB_TYPE)).rowcount
+            changed = conn.execute("UPDATE eval_workflow_tasks SET state='queued',updated_at=? WHERE id=? AND task_type IN (?,?) AND state='waiting_credentials' AND cancel_requested=0", (time.time(), task_id, JOB_TYPE, BATCH_TYPE)).rowcount
             if not changed:
                 raise Conflict("任务当前不能补充凭据")
 
@@ -538,6 +605,12 @@ class JobStore:
         conn.execute("UPDATE eval_workflow_tasks SET state=?,result_json=?,error=?,updated_at=?,finished_at=? WHERE id=?",
                      (state, json.dumps({"report_id": report_id}), error, now, now, task_id))
         self._event(conn, task_id, {"type": "run_finished", "status": report["status"], "report_id": report_id})
+        if report.get("batch_id"):
+            side = report.get("single_side") or "candidate"
+            metrics = {"side": side, **reporting.batch_metrics(report, side)}
+            if not report.get("single_side"):
+                metrics["reference"] = reporting.batch_metrics(report, "reference")
+            conn.execute("UPDATE admission_batch_items SET metrics=? WHERE task_id=?", (json.dumps(metrics), task_id))
         _prune_reports(conn)
 
     def reject_contract(self, task_id):

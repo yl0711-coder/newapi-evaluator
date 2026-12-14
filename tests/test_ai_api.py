@@ -1,0 +1,254 @@
+"""Authenticated Eval HTTP operations with only synthetic local transports."""
+import asyncio
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from fastapi.responses import JSONResponse
+
+from features import ai_api
+from features.admission import api, main
+from features.admission.jobs import AdmissionManager
+from features.protocol_admission.service import Manager
+from features.protocol_admission.storage import Store
+from shared.registry import Registry
+from workbench import create_app
+
+
+class AITests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.registry = Registry(root / "registry")
+        self.ids = [self.registry.save({"name": f"sample-{n}", "base_url": f"https://c{n}.example/v1",
+                    "api_key": f"synthetic-channel-{n}", "multiplier": 1})["id"] for n in range(3)]
+        self.gate = asyncio.Event()
+        self.sent = []
+        self.manager = AdmissionManager(root / "admission/reports.db", self.registry,
+                                        transport=httpx.MockTransport(self.upstream), token_check=AsyncMock())
+        await self.manager.start()
+        self.addAsyncCleanup(self.manager.stop)
+        self.enterContext(patch.object(api, "_manager", return_value=self.manager))
+        self.enterContext(patch.object(main, "wait_between_questions", new=AsyncMock()))
+        self.enterContext(patch.object(ai_api, "get_registry", return_value=self.registry))
+        self.enterContext(patch.dict(os.environ, PLATFORM_USERNAME="synthetic", PLATFORM_PASSWORD="synthetic-login"))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app("all")),
+            base_url="http://testserver/api/ai/v1/", auth=("synthetic", "synthetic-login"))
+        self.addAsyncCleanup(self.client.aclose)
+        self.body = dict(model="synthetic-new", protocol="openai", rounds=1, concurrency=2,
+                         channel_ids="all", confirm_live=True, idempotency_key="sample")
+
+    async def upstream(self, request):
+        self.sent.append((request.url.host, json.loads(request.content)))
+        await self.gate.wait()
+        return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"sample"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+    async def wait_sent(self, count):
+        async with asyncio.timeout(5):
+            while len(self.sent) < count:
+                await asyncio.sleep(.01)
+
+    async def submit(self):
+        response = await self.client.post("admission/batches", json=self.body)
+        self.assertEqual(response.status_code, 202, response.text)
+        return "admission/batches/" + response.json()["batch_id"]
+
+    async def test_parallel_limit_retry_metrics_and_candidates_only(self):
+        url = await self.submit()
+        await self.wait_sent(2)
+        self.assertEqual(url, await self.submit())
+        state = (await self.client.get(url)).json()
+        self.assertEqual(state["counts"], {"running": 2, "queued": 1})
+        self.assertEqual(len(set(host for host, _ in self.sent)), 2)
+        self.assertEqual((await self.client.post("admission/batches", json={**self.body, "rounds": 2})).status_code, 409)
+        self.gate.set()
+        async with asyncio.timeout(10):
+            while not (state := (await self.client.get(url)).json())["done"]:
+                await asyncio.sleep(.02)
+        self.assertEqual(state["counts"], {"succeeded": 3})
+        self.assertEqual(Counter(host for host, _ in self.sent), {f"c{n}.example": 6 for n in range(3)})
+        self.assertEqual([x["metrics"]["ok"] for x in state["items"]], [6]*3)
+        self.manager.token_check.assert_not_awaited()
+        self.assertNotIn("synthetic-channel", json.dumps(state))
+        for item in state["items"]:
+            summary = self.manager.public(item["task_id"])["report"]["summary"]
+            self.assertTrue(summary["evidence"]["coverage_complete"])
+            self.assertEqual(summary["evidence"]["candidate_ok"], 6)
+            self.assertEqual(summary["counts"]["reference_only"], 0)
+            response = await self.client.get(f"runs/admission/{item['task_id']}?detail=true")
+            self.assertEqual(len(response.json()["result"]["questions"]), 6)
+
+    async def test_all_cancel_and_mixed_invalid(self):
+        self.body.update(concurrency="all", channel_ids=self.ids+[999])
+        url = await self.submit()
+        await self.wait_sent(3)
+        self.assertEqual((await self.client.get(url)).json()["counts"], {"running": 3, "rejected": 1})
+        stopped = (await self.client.post(url + "/cancel")).json()
+        self.assertEqual(stopped["counts"], {"cancelled": 3, "rejected": 1})
+        self.assertTrue(stopped["done"])
+
+    async def test_boundaries(self):
+        self.assertEqual((await self.client.get("catalog", auth=None)).status_code, 401)
+        schema = (await self.client.get("openapi.json")).json()
+        self.assertEqual(schema["security"], [{"workbench": []}])
+        self.assertIn("/admission/batches", schema["paths"])
+        for override in ({"confirm_live": False}, {"confirm_live": 1}, {"channel_ids": []},
+                         {"concurrency": 0}, {"channel_ids": [1,1]}, {"api_key": "synthetic-secret"}):
+            result = await self.client.post("admission/batches", json={**self.body, **override})
+            self.assertEqual(result.status_code, 422)
+            self.assertNotIn("synthetic-secret", result.text)
+        self.assertFalse(self.sent)
+
+    async def test_protocol_mock_and_preview(self):
+        manager = Manager(Store(self.manager.store.path.parent / "protocol"), self.registry)
+        with patch.object(ai_api, "protocol_manager", return_value=manager):
+            async with manager.lifespan():
+                plan = {"models": ["synthetic-model"]}
+                preview = (await self.client.post("protocol/preview", json=plan)).json()
+                plan.update(preview_fingerprint=preview["fingerprint"])
+                self.assertEqual((await self.client.post("protocol", json={**plan, "mode":"live"})).status_code, 422)
+                result = (await self.client.post("protocol", json=plan)).json()
+                await asyncio.wait_for(manager.task, 10)
+                data = (await self.client.get("runs/protocol/" + result["run_id"] + "?detail=true")).json()
+                self.assertEqual(data["progress"]["mode"], "mock")
+                self.assertTrue(data["result"]["capabilities"])
+
+    async def test_candy_and_stability(self):
+        with patch.object(ai_api, "resolve_registry_target") as resolve, patch.object(ai_api, "send_probe",
+                return_value={"status":"completed", "valid":True, "text":"21"}) as send:
+            resolve.return_value.channel = {"model":"synthetic"}
+            result = await self.client.post("candy", json=dict(channel_id=1, model="synthetic", confirm_live=True))
+            self.assertIs(result.json()["answer_correct"], True)
+            send.assert_awaited_once()
+            from features.integrity.transport import payload
+            resolve.return_value.channel.update(protocol="anthropic")
+            await self.client.post("candy", json=dict(channel_id=1, model="synthetic", protocol="anthropic", confirm_live=True))
+            self.assertIn("messages", payload(*send.await_args.args))
+        with patch.object(ai_api.stability, "run_schedule", return_value=JSONResponse({"run_id":42, "status":"pending"})):
+            result = await self.client.post("stability", json=dict(schedule_id=1, confirm_live=True))
+            self.assertEqual(result.json()["run_id"], "42")
+
+    async def test_cancel_one_and_global_limit(self):
+        self.manager.batch_limit = 2
+        self.body.update(concurrency="all")
+        self.assertEqual((await self.client.post("admission/batches", json=self.body)).status_code, 422)
+        self.body.update(concurrency=2, channel_ids=self.ids[:2])
+        first = await self.submit()
+        await self.wait_sent(2)
+        self.body.update(idempotency_key="another", channel_ids=self.ids[2:])
+        second = await self.submit()
+        self.assertEqual((await self.client.get(second)).json()["counts"], {"queued": 1})
+        key = (await self.client.get(first)).json()["items"][0]["task_id"]
+        cancelled = await self.client.post(f"runs/admission/{key}/cancel")
+        self.assertEqual(cancelled.json()["state"], "cancelled")
+        await self.wait_sent(3)
+        self.assertEqual((await self.client.get(first)).json()["counts"], {"running":1, "cancelled":1})
+
+    async def test_restart_unknown_not_replayed(self):
+        self.body.update(channel_ids=self.ids[:1])
+        url = await self.submit()
+        await self.wait_sent(1)
+        await self.manager.stop()
+        self.gate.set()
+        await self.manager.start()
+        async with asyncio.timeout(5):
+            while not (state := (await self.client.get(url)).json())["done"]:
+                await asyncio.sleep(.02)
+        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(state["items"][0]["metrics"]["ok"], 5)
+        self.assertEqual(state["items"][0]["metrics"]["questions"][0]["status"], "unknown")
+
+    async def test_optional_paired_all_two_rounds_and_retention(self):
+        self.body.update(reference_channel_id=self.ids[0], concurrency="all", rounds=2)
+        self.gate.set()
+        with patch.object(api.storage, "MAX_REPORTS", 1):
+            url = await self.submit()
+            async with asyncio.timeout(10):
+                while not (state := (await self.client.get(url)).json())["done"]:
+                    await asyncio.sleep(.02)
+        self.assertEqual(state["counts"], {"succeeded": 2})
+        self.assertEqual(Counter(host for host,_ in self.sent), {"c0.example":24,"c1.example":12,"c2.example":12})
+        self.assertEqual(sum(self.manager.public(item["task_id"])["report_removed"] for item in state["items"]), 1)
+        for item in state["items"]:
+            self.assertEqual(item["metrics"]["ok"], 6)
+            self.assertEqual(item["metrics"]["reference"]["ok"], 6)
+            self.assertIsNone(self.manager.public(item["task_id"])["single_side"])
+        for host in ("c1.example","c2.example"):
+            self.assertEqual([body for channel,body in self.sent if channel == host],
+                             [body for channel,body in self.sent if channel == "c1.example"])
+
+    async def test_cancel_interrupted_reservation(self):
+        import hashlib
+        model = ai_api.Batch(**self.body)
+        key = hashlib.sha256(b"batch:sample").hexdigest()[:32]
+        self.manager.store.reserve_batch(key, hashlib.sha256(model.model_dump_json().encode()).hexdigest(), self.ids, 2)
+        result = await self.client.post(f"admission/batches/{key}/cancel")
+        self.assertTrue(result.json()["done"])
+        self.assertEqual((await self.client.get(await self.submit())).json()["counts"], {"rejected": 3})
+        self.assertFalse(self.sent)
+
+    async def test_ordinary_fifo_independent(self):
+        data = dict(channel_id=self.ids[0], reference_channel_id=self.ids[1], model="synthetic-new",
+                    protocol="openai", confirm_live=True, idempotency_key="paired", rounds=1)
+        job = (await self.client.post("admission", json=data)).json()
+        await self.wait_sent(2)
+        self.body.update(channel_ids=self.ids[2:])
+        url = await self.submit()
+        await self.wait_sent(3)
+        self.assertEqual((await self.client.get(url)).json()["counts"], {"running":1})
+        self.assertEqual((await self.client.get("runs/admission/" + job["run_id"])).json()["state"], "running")
+        self.assertEqual(set(host for host,_ in self.sent), {"c0.example","c1.example","c2.example"})
+
+    async def test_reference_only_online_39_parallel(self):
+        for i in range(40):
+            self.registry.save({"base_url": f"https://r{i}.example/v1", "api_key": f"synthetic-ref-{i}",
+                                "multiplier":1, "status":"online", "enabled":i < 39})
+        self.body.update(channel_ids="online", concurrency="all", target_side="reference", expected_channels=40)
+        self.assertEqual((await self.client.post("admission/batches", json=self.body)).status_code, 409)
+        self.assertFalse(self.sent)
+        self.body["expected_channels"] = 39
+        url = await self.submit()
+        await self.wait_sent(39)
+        self.assertEqual((await self.client.get(url)).json()["counts"], {"running":39})
+        self.assertEqual(Counter(host for host,_ in self.sent), {f"r{i}.example":1 for i in range(39)})
+        self.gate.set()
+        async with asyncio.timeout(60):
+            while not (state := (await self.client.get(url)).json())["done"]:
+                await asyncio.sleep(.1)
+        self.assertEqual(state["counts"], {"succeeded":39})
+        self.assertEqual(Counter(host for host,_ in self.sent), {f"r{i}.example":6 for i in range(39)})
+        self.manager.token_check.assert_not_awaited()
+        retained = 0
+        for item in state["items"]:
+            self.assertEqual(item["metrics"]["side"], "reference")
+            self.assertEqual(item["metrics"]["ok"], 6)
+            job = self.manager.public(item["task_id"])
+            self.assertEqual(job["single_side"], "reference")
+            if job["report_removed"]:
+                continue
+            retained += 1
+            report = job["report"]
+            self.assertEqual({m["side"] for m in report["measurements"]}, {"reference"})
+            self.assertEqual({m["side"] for m in report["responses"]}, {"reference"})
+            self.assertEqual(report["summary"]["evidence"]["reference_ok"], 6)
+            self.assertEqual({m["candidate_status"] for m in report["pairs"]}, {"not_requested"})
+        self.assertEqual(retained,30)
+
+    async def test_reference_only_restart_revalidates_online(self):
+        channel = self.registry.save({"base_url":"https://online.example/v1", "api_key":"synthetic-online",
+                                      "status":"online", "multiplier":1})
+        self.body.update(channel_ids="online", target_side="reference", expected_channels=1)
+        url = await self.submit()
+        await self.wait_sent(1)
+        await self.manager.stop()
+        self.registry.save({**channel, "status":"recorded"}, channel["id"], channel["version"])
+        self.gate.set()
+        await self.manager.start()
+        self.assertEqual((await self.client.get(url)).json()["counts"], {"failed":1})
+        self.assertEqual(len(self.sent),1)

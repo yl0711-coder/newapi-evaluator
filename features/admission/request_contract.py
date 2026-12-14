@@ -6,21 +6,25 @@ from . import main as engine
 
 
 def snapshot(configuration, *, token_enabled):
+    batch = configuration.get("batch")
+    single = batch and batch["single_side"]
+    sides = (single,) if single else ("candidate", "reference")
+    seed = batch["id"] if batch else configuration["run_id"]
     endpoints = {side: engine.EndpointConfig(base_url=configuration[side]["base_url"],
         model=configuration[side]["model"], protocol=configuration[side]["protocol"],
-        api_key="contract-placeholder") for side in ("candidate", "reference")}
+        api_key="contract-placeholder") for side in sides}
     requests = []
     questions = engine.questions_for(configuration.get("injection_probe", False))
     for number in range(1, configuration["rounds"] + 1):
         for question in questions:
-            selected = engine.select_question_variant(question, f"{configuration['run_id']}:{number}")
+            selected = engine.select_question_variant(question, f"{seed}:{number}")
             for side, endpoint in endpoints.items():
                 requests.append({"round": number, "question_id": question["id"], "side": side,
                     "variant_id": selected.get("variant_id", "original"),
                     "url": engine.endpoint_url(endpoint), "headers": engine.build_headers(endpoint),
                     "body": engine.build_payload(endpoint, selected)})
     token_requests = []
-    if token_enabled and engine.supports_token_check(endpoints["candidate"].protocol, endpoints["reference"].protocol):
+    if not single and token_enabled and engine.supports_token_check(endpoints["candidate"].protocol, endpoints["reference"].protocol):
         from features.token_usage import transport
         for side, endpoint in endpoints.items():
             value = endpoint.model_dump()

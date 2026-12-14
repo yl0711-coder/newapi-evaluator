@@ -71,6 +71,9 @@ def create_app(mode: str | None = None):
 
     app = FastAPI(title="模型测试工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     install_access(app)
+    if mode == "all":
+        from features.ai_api import PREFIX, create_api
+        app.mount(PREFIX, create_api())
     app.include_router(router)
     app.include_router(feishu_channels_router)
     app.include_router(model_coverage_router)
