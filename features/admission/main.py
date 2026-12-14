@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+from contextlib import aclosing
 from pathlib import Path
 from time import perf_counter, time
 from typing import Any, AsyncIterator, Literal
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from shared.redaction import scrub
 from features.admission.evidence import (cache_usage, empty_cache_metrics as _empty_cache_metrics,
+                                         merge_cache_usage, normal_text_finish,
                                          previous_response_identity, response_identity, response_output)
 from features.token_usage.domain import tokens as reported_token_count
 
@@ -472,11 +474,11 @@ def _usage_cache_metrics(payload: dict[str, Any], requested_protocol: str | None
     response = payload.get("response") if isinstance(payload.get("response"), dict) else {}
     message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
     protocol = _usage_protocol(payload, requested_protocol)
+    result = _empty_cache_metrics()
     for usage in (payload.get("usage"), response.get("usage"), message.get("usage")):
-        result = cache_usage(usage, protocol)
-        if result["cache_status"] != "not_reported":
-            return result
-    return None
+        if usage is not None:
+            result = merge_cache_usage(result, cache_usage(usage, protocol))
+    return result if result["cache_status"] != "not_reported" else None
 
 
 def _stream_event(
@@ -616,6 +618,7 @@ def _gemini_event(payload: dict[str, Any]) -> dict[str, Any]:
     model, response_id = payload.get("modelVersion"), payload.get("responseId")
     return _stream_event(
         response_format="gemini", content="".join(answer), reasoning="".join(thoughts),
+        protocol_error="" if content.get("role", "model") == "model" else "protocol_error",
         finish_reason=blocked or finish, refused=bool(blocked) or finish in GEMINI_FILTER_REASONS,
         input_tokens=cache_metrics["input_tokens"] if cache_metrics else None,
         output_tokens=reported_token_count(usage.get("candidatesTokenCount")),
@@ -690,6 +693,8 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
         return _stream_event(
             content=content,
             reasoning=reasoning,
+            protocol_error=("protocol_error" if any(item.get("role", "assistant") != "assistant"
+                                                    for item in (delta, message)) else ""),
             finish_reason=str(choice.get("finish_reason") or ""),
             refused=bool(delta.get("refusal") or message.get("refusal")),
             response_format=response_format,
@@ -712,6 +717,7 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
             return _stream_event(response_format="anthropic", protocol_error="protocol_error")
         return _stream_event(
             response_format="anthropic",
+            protocol_error="" if payload.get("role", "assistant") == "assistant" else "protocol_error",
             final_content="".join(block["text"] for block in blocks if block.get("type") == "text"),
             final_reasoning="".join(block["thinking"] for block in blocks if block.get("type") == "thinking"),
             finish_reason=str(payload.get("stop_reason") or ""),
@@ -775,10 +781,14 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
         )
     if event_type in {"message_start", "message_stop", "content_block_start", "content_block_stop"}:
         content_block = payload.get("content_block") or {}
+        message = payload.get("message", {})
+        bad_role = event_type == "message_start" and (
+            not isinstance(message, dict) or message.get("role", "assistant") != "assistant")
         return _stream_event(
             content=_text_value(content_block.get("text")),
             reasoning=_text_value(content_block.get("thinking")),
             response_format="anthropic",
+            protocol_error="protocol_error" if bad_role else "",
             output_tokens=output_tokens,
             input_tokens=input_tokens,
             cache_metrics=cache_metrics,
@@ -799,7 +809,9 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
         try:
             content, refused = response_output(response)
         except ValueError:
-            return _stream_event(response_format="responses", protocol_error="protocol_error")
+            return _stream_event(response_format="responses", protocol_error="protocol_error",
+                                 cache_metrics=cache_metrics, input_tokens=input_tokens,
+                                 output_tokens=output_tokens, **metadata)
         return _stream_event(
             finish_reason=str(incomplete_details.get("reason") or status),
             response_format="responses",
@@ -817,7 +829,12 @@ def parse_stream_line(line: str, protocol: str | None = None) -> dict[str, Any] 
             **metadata,
         )
     if event_type.startswith("response."):
+        item = payload.get("item")
+        bad_role = (event_type in {"response.output_item.added", "response.output_item.done"}
+                    and isinstance(item, dict) and item.get("type") == "message"
+                    and item.get("role", "assistant") != "assistant")
         return _stream_event(response_format="responses", input_tokens=input_tokens,
+                             protocol_error="protocol_error" if bad_role else "",
                              cache_metrics=cache_metrics, **metadata)
     if output_tokens is not None or cache_metrics is not None:
         return _stream_event(response_format="usage", output_tokens=output_tokens, input_tokens=input_tokens,
@@ -1409,7 +1426,6 @@ async def _measure_side(
     refused = False
     reasoning_tokens = input_tokens = None
     cache_metrics = _empty_cache_metrics()
-    cache_usage_conflict = False
     text_blocks: dict[tuple[int, int], str] = {}
     text_recovered = False
     anthropic_snapshot = None
@@ -1519,16 +1535,7 @@ async def _measure_side(
                     input_tokens = parsed["input_tokens"]
                 incoming_cache_metrics = parsed.get("cache_metrics")
                 if incoming_cache_metrics is not None:
-                    old, new = cache_metrics, incoming_cache_metrics
-                    if old["cache_status"] != "not_reported":
-                        cache_usage_conflict |= (
-                            "invalid" in (old["cache_status"], new["cache_status"])
-                            or old["input_tokens"] != new["input_tokens"]
-                            or (old["cache_status"] == new["cache_status"] == "reported" and old != new)
-                        )
-                    if (cache_metrics["cache_status"] not in {"reported", "invalid"}
-                            or incoming_cache_metrics["cache_status"] in {"reported", "invalid"}):
-                        cache_metrics = incoming_cache_metrics
+                    cache_metrics = merge_cache_usage(cache_metrics, incoming_cache_metrics)
                 content_delta = parsed["content"]
                 reasoning_delta = parsed["reasoning"]
                 if config.protocol == "responses":
@@ -1669,17 +1676,17 @@ async def _measure_side(
             ok, status, error = False, "empty", "上游未返回答案正文。"
         elif gemini_native and not finish_reason:
             ok, status, error = False, "incomplete_stream", "未收到 Gemini 原生流的结束原因。"
-        elif gemini_native and finish_reason != "STOP":
+        elif gemini_native and not normal_text_finish(response_formats, finish_reason):
             ok, status, error = False, "protocol_error", "Gemini 原生流未以 STOP 正常结束。"
         elif gemini_native and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"
         elif "anthropic" in response_formats and (not finish_reason or (not message_stop_seen and anthropic_snapshot is None)):
             ok, status, error = False, "incomplete_stream", "未收到完整的 Anthropic 结束事件。"
-        elif "anthropic" in response_formats and normalized_finish_reason not in {"end_turn", "stop_sequence"}:
+        elif "anthropic" in response_formats and not normal_text_finish(response_formats, finish_reason):
             ok, status, error = False, "protocol_error", "Messages 未以正常文本结束原因终止。"
         elif "anthropic" in response_formats and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"
-        elif chat_response and normalized_finish_reason not in {"", "stop"}:
+        elif chat_response and finish_reason and not normal_text_finish(response_formats, finish_reason):
             ok, status, error = False, "protocol_error", "Chat 未以正常文本结束原因终止。"
         elif chat_response and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"
@@ -1720,7 +1727,7 @@ async def _measure_side(
                 **({"reasoning_tokens": reasoning_tokens} if gemini_chat or gemini_native or config.protocol == "responses" else {}),
                 "protocol_completed": ok or (status == "empty" and bool(finish_reason)
                     and ("chat_delta" not in response_formats or done_seen)),
-                "cache_usage_conflict": cache_usage_conflict,
+                "cache_usage_conflict": cache_metrics.get("cache_usage_conflict", False),
                 **({"response_status": response_status,
                     "text_recovered_from_completion": text_recovered}
                    if config.protocol == "responses" else {}),
@@ -1779,11 +1786,11 @@ async def run_question(
         asyncio.create_task(measure_side("reference", body.reference, question, queue, client, start_gate, before_send,
                                          secrets=(body.candidate.api_key,))),
     ]
-    await asyncio.sleep(0)
-    start_gate.set()
     finished = 0
     event_task = None
     try:
+        await asyncio.sleep(0)
+        start_gate.set()
         while finished < 2:
             event_task = asyncio.create_task(queue.get())
             pending = [task for task in tasks if not task.done()]
@@ -1889,8 +1896,9 @@ async def compare(body: CompareRequest, request: Request) -> StreamingResponse:
                             "rounds": body.rounds,
                         }
                     )
-                    async for event in run_question(body, question, client):
-                        yield encode_event({**event, "round": round_number})
+                    async with aclosing(run_question(body, question, client)) as events:
+                        async for event in events:
+                            yield encode_event({**event, "round": round_number})
                     yield encode_event(
                         {
                             "type": "question_finished",

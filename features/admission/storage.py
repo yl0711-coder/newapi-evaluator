@@ -99,7 +99,41 @@ def cursor() -> Iterator[sqlite3.Cursor]:
             current.close()
 
 
-def _summary(row: sqlite3.Row) -> dict[str, Any]:
+class ReportTooLarge(ValueError):
+    """The encoded report exceeded the storage budget."""
+
+
+def _final_report(conn, task_id, source):
+    """Derive unconfirmed measurements from the same ledger at finish and on read."""
+    report = {**source, "measurements": list(source.get("measurements", []))}
+    measured = {(row["round"], row["question_id"], row["side"]) for row in report["measurements"]}
+    unresolved = conn.execute("SELECT step_id FROM admission_steps WHERE task_id=? "
+                              "AND state='unknown' AND step_id NOT LIKE 'token:%' ORDER BY step_id", (task_id,))
+    for step in unresolved:
+        number, question_id, side = step[0].split(":")
+        if (int(number), question_id, side) not in measured:
+            report["measurements"].append({"type": "side_finished", "round": int(number), "question_id": question_id,
+                "side": side, "pair_id": f"{report['run_id']}:{number}:{question_id}",
+                "round_role": "warmup" if int(number) <= report.get("warmup_rounds", 0) else "evaluated",
+                "ok": False, "status": "unknown", "transport_completed": False, "error_category": "unknown",
+                "error": "请求已发送但结果未确认，未重放"})
+    return reporting.finalize_report(report)
+
+
+def _read_report(conn, encoded, report_id):
+    report = json.loads(encoded)
+    if not isinstance(report, dict):
+        raise ValueError("准入报告格式无效")
+    if report_id is not None and report.pop("_compact", False):
+        task_id, reported_at = conn.execute(
+            "SELECT j.task_id,r.reported_at FROM reports r JOIN admission_jobs j ON j.report_id=r.id "
+            "WHERE r.id=?", (report_id,)).fetchone()
+        report["created_at"] = reported_at
+        return _final_report(conn, task_id, report)
+    return report
+
+
+def _summary(row: sqlite3.Row, conn) -> dict[str, Any]:
     result = {
         "id": int(row["id"]),
         "created_at": float(row["created_at"]),
@@ -112,7 +146,7 @@ def _summary(row: sqlite3.Row) -> dict[str, Any]:
     }
     if "report_json" in row.keys():
         try:
-            report = json.loads(row["report_json"])
+            report = _read_report(conn, row["report_json"], row["id"])
             for side in ("candidate", "reference"):
                 endpoint = reporting.endpoint_identity(report.get(side, {}))
                 result[side] = endpoint
@@ -154,13 +188,15 @@ def save_report(report: dict[str, Any]) -> dict[str, Any]:
         report_id = int(cur.lastrowid)
         _prune_reports(cur)
         row = cur.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
-    assert row is not None
-    return _summary(row)
+        assert row is not None
+        return _summary(row, cur.connection)
 
 
 def list_reports(limit: int = MAX_REPORTS) -> list[dict[str, Any]]:
     limit = min(MAX_REPORTS, max(1, int(limit)))
     with cursor() as cur:
+        # A concurrent completion can prune a report while its summary is read.
+        cur.execute("BEGIN")
         rows = cur.execute(
             "SELECT id,created_at,reported_at,status,candidate_url,candidate_model,"
             "reference_name,reference_model,report_json FROM reports "
@@ -168,16 +204,16 @@ def list_reports(limit: int = MAX_REPORTS) -> list[dict[str, Any]]:
             (limit,),
         )
         # A technical report may be 4 MiB. Keep only the current body in memory.
-        return [_summary(row) for row in rows]
+        return [_summary(row, cur.connection) for row in rows]
 
 
 def get_report(report_id: int) -> dict[str, Any] | None:
     with cursor() as cur:
+        cur.execute("BEGIN")
         row = cur.execute("SELECT id,report_json FROM reports WHERE id=?", (report_id,)).fetchone()
-    if row is None:
-        return None
-    report = json.loads(row["report_json"])
-    return {"id": int(row["id"]), **report}
+        if row is None:
+            return None
+        return {"id": int(row["id"]), **_read_report(cur.connection, row["report_json"], report_id)}
 
 
 def delete_report(report_id: int) -> bool:
@@ -419,7 +455,7 @@ class JobStore:
     def _encode(report):
         encoded = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(encoded.encode()) > MAX_REPORT_BYTES:
-            raise ValueError("准入报告超过 4 MiB")
+            raise ReportTooLarge("准入报告超过 4 MiB")
         return encoded
 
     def create(self, task_id, configuration, report, steps):
@@ -506,15 +542,17 @@ class JobStore:
         if task["task_type"] not in (JOB_TYPE, BATCH_TYPE):
             raise KeyError("准入任务不存在")
         with self.connect() as conn:
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM admission_jobs WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                raise KeyError("准入任务快照不存在")
+            report = _read_report(conn, row["report_json"], row["report_id"])
             steps = conn.execute("SELECT step_id,state FROM admission_steps WHERE task_id=?", (task_id,)).fetchall()
             results = conn.execute("SELECT step_id,result_json FROM admission_step_results WHERE task_id=?", (task_id,)).fetchall()
             position = conn.execute("SELECT COUNT(*) FROM eval_workflow_tasks WHERE task_type=? AND state IN ('queued','running','waiting_credentials') AND (created_at<? OR (created_at=? AND id<=?))",
                                     (task["task_type"], task["created_at"], task["created_at"], task_id)).fetchone()[0]
-        if row is None:
-            raise KeyError("准入任务快照不存在")
         return {**task, "configuration": json.loads(row["configuration_json"]),
-                "report": json.loads(row["report_json"]), "report_id": row["report_id"],
+                "report": report, "report_id": row["report_id"],
                 "remaining_seconds": row["remaining_seconds"], "execution_deadline": row["execution_deadline"],
                 "steps": {step["step_id"]: step["state"] for step in steps},
                 "step_results": {item["step_id"]: json.loads(item["result_json"]) for item in results},
@@ -620,19 +658,19 @@ class JobStore:
 
     def _finish_transaction(self, conn, task_id, report, state, error, now):
         conn.execute("UPDATE admission_steps SET state='unknown' WHERE task_id=? AND state='sending'", (task_id,))
-        unresolved = conn.execute("SELECT step_id FROM admission_steps WHERE task_id=? AND state='unknown' AND step_id NOT LIKE 'token:%'", (task_id,)).fetchall()
-        measured = {(row["round"], row["question_id"], row["side"]) for row in report.get("measurements", [])}
-        for step in unresolved:
-            number, question_id, side = step[0].split(":")
-            identity = (int(number), question_id, side)
-            if identity not in measured:
-                report.setdefault("measurements", []).append({"type": "side_finished", "round": int(number), "question_id": question_id,
-                    "side": side, "pair_id": f"{report['run_id']}:{number}:{question_id}",
-                    "round_role": "warmup" if int(number) <= report.get("warmup_rounds", 0) else "evaluated",
-                    "ok": False, "status": "unknown", "transport_completed": False, "error_category": "unknown",
-                    "error": "请求已发送但结果未确认，未重放"})
-        report = reporting.finalize_report(report)
-        encoded = self._encode(report)
+        report = _final_report(conn, task_id, report)
+        try:
+            encoded = self._encode(report)
+        except ReportTooLarge:
+            # The last committed checkpoint already fits. Rebuild derived pairs,
+            # summary and unknown steps on read. The timestamp is also in reports,
+            # so replacing it by the marker leaves room even at the exact limit.
+            saved = conn.execute("SELECT report_json FROM admission_jobs WHERE task_id=?", (task_id,)).fetchone()
+            source = json.loads(saved[0])
+            source["status"] = report["status"]
+            report = _final_report(conn, task_id, source)
+            source.pop("created_at")
+            encoded = self._encode({**source, "_compact": 1})
         candidate, reference = report["candidate"], report["reference"]
         cur = conn.execute("INSERT INTO reports(created_at,reported_at,status,candidate_url,candidate_model,reference_name,reference_model,report_json) VALUES(?,?,?,?,?,?,?,?)",
                            (now, report["created_at"], report["status"], candidate["base_url"], candidate["model"], reference.get("name") or reference["base_url"], reference["model"], encoded))

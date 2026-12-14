@@ -39,6 +39,24 @@ class CacheAcceptanceTests(unittest.TestCase):
   self.assertFalse(validate_session_prefixes(evidence, 1))
 
 class EvidenceAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrong_output_role_cannot_pass_native_or_projected_continuation(self):
+        import json
+        from features.admission.main import parse_stream_line
+
+        for role in ("assistant", "user", "system", "tool", None):
+            with self.subTest(role=role):
+                payload = self.evidence("quick")
+                session = payload["candidate_sessions"][0]
+                event = session[1]
+                event["response"]["output"] = [{"type": "message", "role": role,
+                                                 "content": [{"type": "output_text", "text": "fixture"}]}]
+                native = await self.evaluate(payload)
+                session[1] = dict(parse_stream_line(json.dumps(event), "responses"), session_id=event["session_id"])
+                parsed = await self.evaluate(payload)
+                for result in (native, parsed):
+                    self.assertEqual(result["valid_continuations"], 3 if role == "assistant" else 2)
+                    self.assertEqual(result["admitted_continuation_rate"], .98 if role == "assistant" else None)
+
     def test_native_output_and_projected_counts_must_not_contradict_a_success(self):
         for output in ([], [{"type": "message", "content": [{"type": "refusal", "refusal": "test"}]}],
                        [{"type": "message", "status": "incomplete",

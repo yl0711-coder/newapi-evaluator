@@ -5,7 +5,8 @@ from collections import Counter
 from statistics import median
 from typing import Any
 
-from features.admission.evidence import successful_evidence, valid_cache_counts
+from features.admission.evidence import (INCLUSIVE_BASIS, MESSAGES_BASIS, normal_text_finish,
+                                         observed_protocol, successful_evidence, valid_cache_counts)
 
 
 SIDES = ("candidate", "reference")
@@ -226,15 +227,27 @@ def _cache_sample_matches(item: dict, answers: dict | None) -> bool:
         return False
     if "cache_request_hit" in item and item["cache_request_hit"] is not (hit > 0):
         return False
-    if "finish_reason" in item and str(item["finish_reason"]).lower() not in (
-            "completed", "stop", "end_turn", "stop_sequence"):
+    observed = item.get("response_format", "")
+    if not isinstance(observed, str):
+        return False
+    formats = set(observed.split(",")) if observed else set()
+    protocol = observed_protocol(formats)
+    if formats and not protocol:
+        return False
+    if "finish_reason" in item and not normal_text_finish(formats, item["finish_reason"]):
         return False
     basis = item.get("cache_rate_basis")
-    if basis in ("uncached_input_plus_cache_read_and_write", "total_input_tokens_includes_cached_tokens"):
+    if protocol:
+        expected = MESSAGES_BASIS if protocol == "anthropic" else INCLUSIVE_BASIS
+        if basis not in (None, "", expected):
+            return False
+        if "input_tokens" in item:
+            basis = expected
+    if basis in (MESSAGES_BASIS, INCLUSIVE_BASIS):
         raw = item.get("input_tokens")
         if type(raw) is not int or raw < 0:
             return False
-        if basis == "uncached_input_plus_cache_read_and_write":
+        if basis == MESSAGES_BASIS:
             if write is None or total != raw + hit + write:
                 return False
         elif total != raw:
@@ -256,8 +269,11 @@ def _cache_sample_matches(item: dict, answers: dict | None) -> bool:
 
 
 def _cache_side_summary(measurements: list[dict[str, Any]], answers: dict | None) -> dict[str, Any]:
-    statuses = Counter(str(item.get("cache_status") or "not_reported") for item in measurements)
+    # Check uniqueness before trusting a row's role. A conflicting duplicate
+    # cannot exempt itself by claiming to be a warm-up in an evaluated round.
     identities = Counter((item["round"], item["question_id"]) for item in measurements)
+    measurements = [item for item in measurements if item.get("round_role") == "evaluated"]
+    statuses = Counter(str(item.get("cache_status") or "not_reported") for item in measurements)
     reported = [
         item for item in measurements
         if item.get("cache_status") == "reported"
@@ -314,7 +330,7 @@ def build_cache_summary(report: dict[str, Any]) -> dict[str, Any]:
             answers[key] = row if key not in answers else None
     measurements = [
         item for item in report.get("measurements", [])
-        if item.get("round_role") == "evaluated" and isinstance(item.get("question_id"), str) and item["question_id"]
+        if isinstance(item.get("question_id"), str) and item["question_id"]
         and type(item.get("round")) is int and report.get("warmup_rounds", 0) < item["round"]
         and ("rounds" not in report or item["round"] <= report["rounds"])
     ]

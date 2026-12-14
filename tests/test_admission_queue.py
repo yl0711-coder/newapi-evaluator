@@ -623,6 +623,169 @@ class AdmissionQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.store.events(first["id"])["events"], [])
         self.assertEqual(len(self.manager.store.get(active["id"])["report"]["questions"]), 6)
 
+    async def test_checkpoint_overflow_closes_inflight_streams_before_advancing(self):
+        await self.manager.stop()
+        store = self.manager.store
+        closed = []
+
+        class Blocked(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"' + b'x' * 1024 + b'"}}]}\n\n'
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                closed.append(self)
+
+        self.manager.transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Blocked()))
+        checkpoint = store.checkpoint
+
+        def capped(task_id, report, event, **kwargs):
+            if event["type"] == "chunk":
+                previous = store.get(task_id)["report"]
+                with patch.object(storage, "MAX_REPORT_BYTES", len(store._encode(previous).encode())):
+                    return checkpoint(task_id, report, event, **kwargs)
+            return checkpoint(task_id, report, event, **kwargs)
+
+        for single in (False, True):
+            with self.subTest(single=single):
+                closed.clear()
+                if single:
+                    store.reserve_batch("overflow", "digest", [-1], 1)
+                    job = await self.manager.enqueue(self.body(), batch={
+                        "id": "overflow", "channel_id": -1, "single_side": "candidate", "temporary": True})
+                    self.assertEqual(store.claim_batch(), job["id"])
+                    owner, name = self.manager, "_single_side"
+                else:
+                    job = await self.manager.enqueue(self.body())
+                    self.assertEqual(store.queue.claim_next(task_type=storage.JOB_TYPE, serial=True)["id"], job["id"])
+                    owner, name = engine, "run_question"
+                # Retain the iterator so garbage collection cannot hide a leaked request.
+                iterators = []
+                original = getattr(owner, name)
+                def track(*args, **kwargs):
+                    stream = original(*args, **kwargs)
+                    iterators.append(stream)
+                    return stream
+                try:
+                    with patch.object(owner, name, side_effect=track), patch.object(store, "checkpoint", side_effect=capped):
+                        await asyncio.wait_for(self.manager._execute(job["id"]), 3)
+                    final = store.get(job["id"])
+                    self.assertEqual(final["state"], "failed")
+                    self.assertIn("保存上限", final["error"])
+                    self.assertEqual(final["report"]["summary"]["counts"]["unknown"], 1)
+                    self.assertEqual(list(final["steps"].values()).count("unknown"), 1 if single else 2)
+                    self.assertEqual(len(set(closed)), 1 if single else 2)
+                finally:
+                    for stream in iterators:
+                        await stream.aclose()
+        following = await self.manager.enqueue(self.body("second"))
+        self.assertEqual(store.queue.claim_next(task_type=storage.JOB_TYPE, serial=True)["id"], following["id"])
+
+    async def test_cancel_before_pair_release_collects_both_waiters(self):
+        waiters = []
+        async def waiting(side, config, question, queue, client, start_gate, *args, **kwargs):
+            waiters.append(asyncio.current_task())
+            await start_gate.wait()
+        with patch.object(engine, "measure_side", new=waiting):
+            endpoint = self.body().candidate
+            stream = engine.run_question(SimpleNamespace(candidate=endpoint, reference=endpoint), engine.QUESTIONS[0], None)
+            first = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            first.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                self.assertEqual(len(waiters), 2)
+                self.assertTrue(all(task.done() for task in waiters))
+            finally:
+                for task in waiters:
+                    task.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+                await stream.aclose()
+
+    async def test_terminal_aggregation_can_outgrow_the_checkpoint_without_blocking_fifo(self):
+        await self.manager.stop()
+        store = self.manager.store
+        job = await self.manager.enqueue(self.body())
+        task = store.queue.claim_next(task_type=storage.JOB_TYPE, serial=True)
+        self.assertEqual(task["id"], job["id"])
+        # Capture this run after the last confirmed step, just before aggregation.
+        with patch.object(store, "finish") as finish:
+            await self.manager._execute(task["id"])
+        finish.assert_called_once()
+        self.assertEqual(finish.call_args.args[2], "succeeded")
+        snapshot = store.get(task["id"])["report"]
+        expected = reporting.finalize_report(dict(snapshot, status="completed"))
+        ceiling = len(store._encode(snapshot).encode())
+        self.assertGreater(len(store._encode(expected).encode()), ceiling)
+        with patch.object(storage, "MAX_REPORT_BYTES", ceiling):
+            final = store.finish(task["id"], dict(snapshot, status="completed"), "succeeded")
+            self.assertEqual(final["state"], "succeeded")
+            self.assertEqual(final["report"], expected)
+            self.assertEqual(set(final["steps"].values()), {"confirmed"})
+            with store.connect() as conn:
+                for table in ("admission_jobs", "reports"):
+                    field = "task_id" if table == "admission_jobs" else "id"
+                    key = task["id"] if table == "admission_jobs" else final["report_id"]
+                    size = conn.execute(f"SELECT length(CAST(report_json AS BLOB)) FROM {table} WHERE {field}=?", (key,)).fetchone()[0]
+                    self.assertLessEqual(size, ceiling)
+        with patch.object(storage, "DB_PATH", self.path):
+            storage.close()
+            self.assertEqual(storage.get_report(final["report_id"]), {"id": final["report_id"], **expected})
+            storage.close()
+        restarted = storage.JobStore(self.path)
+        self.assertEqual(restarted.recover(), 0)
+        self.assertEqual(restarted.get(task["id"])["report"], expected)
+        # A concurrent writer may evict the last row between the list query and
+        # reconstruction. Both queries must observe the same SQLite snapshot.
+        read = storage._read_report
+        def evict_then_read(conn, encoded, report_id):
+            with restarted.connect() as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                self.assertEqual(storage._remove_reports(writer, [report_id]), 1)
+            return read(conn, encoded, report_id)
+
+        with patch.object(storage, "DB_PATH", self.path):
+            with patch.object(storage, "_read_report", side_effect=evict_then_read):
+                self.assertEqual(storage.list_reports()[0]["valid_pairs"], 6)
+            self.assertIsNone(storage.get_report(final["report_id"]))
+            self.assertEqual(restarted.get(task["id"])["report"], {})
+            storage.close()
+        following = await self.manager.enqueue(self.body("second"))
+        self.assertEqual(restarted.queue.claim_next(task_type=storage.JOB_TYPE, serial=True)["id"], following["id"])
+        self.assertEqual(len(self.sent), 12)
+
+    async def test_near_limit_batch_recovery_preserves_unknown_and_cancellation(self):
+        await self.manager.stop()
+        store = self.manager.store
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                batch_id = f"synthetic-{cancel}"
+                store.reserve_batch(batch_id, "digest", [-1], 1)
+                job = await self.manager.enqueue(self.body(), batch={
+                    "id": batch_id, "channel_id": -1, "single_side": "candidate", "temporary": True})
+                self.assertEqual(store.claim_batch(), job["id"])
+                snapshot = store.get(job["id"])["report"]
+                step = next(iter(store.get(job["id"])["steps"]))
+                self.assertTrue(store.begin_step(job["id"], step))
+                if cancel:
+                    store.seal_batch(batch_id)
+                with patch.object(storage, "MAX_REPORT_BYTES", len(store._encode(snapshot).encode())):
+                    store.recover()
+                    if not cancel:
+                        store.reject_contract(job["id"])
+                final = storage.JobStore(self.path).get(job["id"])
+                self.assertEqual(final["state"], "cancelled" if cancel else "failed")
+                self.assertEqual(final["report"]["status"], "canceled" if cancel else "failed")
+                self.assertEqual(final["steps"][step], "unknown")
+                self.assertEqual(final["report"]["measurements"][0]["status"], "unknown")
+                self.assertEqual(final["report"]["summary"]["counts"]["unknown"], 1)
+                self.assertEqual(store.batch(batch_id)["items"][0]["metrics"]["questions"][0]["status"], "unknown")
+                self.assertEqual(store.recover(), 0)
+                self.assertEqual(store.get(job["id"])["report_id"], final["report_id"])
+                self.assertIsNone(store.claim_batch())
+        self.assertEqual(len(self.sent), 0)
+
     async def test_remediation_cancel_summary_equals_persisted_detail(self):
         self.block_first_pair = True
         job = await self.manager.enqueue(self.body())

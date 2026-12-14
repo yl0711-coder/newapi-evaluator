@@ -38,6 +38,77 @@ def base_report():
 
 
 class AdmissionReportingTests(unittest.TestCase):
+    def test_duplicates_cannot_hide_behind_missing_or_wrong_round_roles(self):
+        report = base_report()
+        report["responses"] = [dict(round=2, question_id="q1", side=side, content="fixture")
+                               for side in reporting.SIDES]
+        first = dict(measurement(2, "q1", "candidate"), cache_status="reported",
+                     cache_total_input_tokens=100, cache_hit_input_tokens=98)
+        reference = dict(first, side="reference", cache_hit_input_tokens=0)
+        extra = dict(first, cache_hit_input_tokens=0)
+        extra.pop("round_role")
+        for duplicate in (extra, dict(extra, round_role="warmup"), dict(extra, round_role="evaluated")):
+            for order in ([first, duplicate], [duplicate, first]):
+                with self.subTest(role=duplicate.get("round_role"), reversed=order[0] is duplicate):
+                    report["measurements"] = [*order, reference]
+                    for build in (reporting.finalize_report, reporting.public_report):
+                        cache = build(report)["summary"]["cache"]
+                        self.assertEqual(cache["candidate"]["reported_requests"], 0)
+                        self.assertIsNone(cache["candidate"]["rate"])
+                        self.assertEqual(cache["reference"]["reported_requests"], 1)
+                        self.assertEqual(cache["reference"]["rate"], 0.0)
+
+    def test_actual_wire_format_constrains_historical_input_totals(self):
+        report = base_report()
+        report["responses"] = [dict(round=2, question_id="q1", side="candidate", content="synthetic")]
+        row = dict(measurement(2, "q1", "candidate"), cache_status="reported",
+                   cache_total_input_tokens=100, cache_hit_input_tokens=98, cache_write_input_tokens=0)
+        inclusive = "total_input_tokens_includes_cached_tokens"
+        separate = "uncached_input_plus_cache_read_and_write"
+        for observed, reason, raw, expected, wrong in (
+            ("anthropic", "end_turn", 2, separate, inclusive),
+            ("responses", "completed", 100, inclusive, separate),
+            ("chat_delta,usage", "stop", 100, inclusive, separate),
+            ("gemini", "STOP", 100, inclusive, separate),
+        ):
+            for fields, valid in (({}, True), ({"cache_rate_basis": expected}, True),
+                                  ({"cache_rate_basis": wrong}, False),
+                                  ({"input_tokens": 102 - raw}, False),
+                                  ({"cache_rate_basis": wrong, "input_tokens": 102 - raw}, False)):
+                with self.subTest(observed=observed, fields=fields):
+                    current = dict(row, response_format=observed, finish_reason=reason, input_tokens=raw)
+                    report["measurements"] = [{**current, **fields}]
+                    for build in (reporting.finalize_report, reporting.public_report):
+                        sample = build(report)["summary"]["cache"]["candidate"]
+                        self.assertEqual(sample["reported_requests"], int(valid))
+                        self.assertEqual(sample["rate"], .98 if valid else None)
+
+    def test_history_checks_the_observed_format_instead_of_the_requested_protocol(self):
+        report = base_report()  # An OpenAI-compatible route can return native Messages.
+        row = dict(measurement(2, "q1", "candidate"), cache_status="reported",
+                   cache_hit_input_tokens=50, cache_total_input_tokens=100)
+        report["responses"] = [dict(round=2, question_id="q1", side="candidate", content="synthetic")]
+        for observed, reason, eligible in (
+            ("anthropic", "stop", False),  # v2.1.0 synthesized this from message_stop.
+            ("anthropic", "end_turn", True), ("anthropic,usage", "stop_sequence", True),
+            ("chat_delta,usage", "stop", True), ("chat_message", "end_turn", False),
+            ("responses", "completed", True), ("responses", "stop", False),
+            ("gemini", "STOP", True), ("gemini", "stop", False),
+            ("anthropic,chat_delta", "stop", False), (["chat_delta"], "stop", False),
+            (None, "stop", True), (None, "end_turn", True),
+        ):
+            with self.subTest(observed=observed, reason=reason):
+                current = dict(row, finish_reason=reason)
+                if observed is not None:
+                    current["response_format"] = observed
+                report["measurements"] = [current]
+                for build in (reporting.finalize_report, reporting.public_report):
+                    cache = build(report)["summary"]["cache"]["candidate"]
+                    self.assertEqual(cache["observed_requests"], 1)
+                    self.assertEqual(cache["reported_requests"], int(eligible))
+                    self.assertEqual(cache["rate"], .5 if eligible else None)
+                self.assertEqual(current["finish_reason"], reason)
+
     def test_history_does_not_count_contradictory_evidence_or_blank_answers(self):
         report = base_report()
         row = dict(measurement(2, "q1", "candidate"), cache_status="reported",

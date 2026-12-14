@@ -91,6 +91,59 @@ class FixtureStream(httpx.AsyncByteStream):
 
 
 class RawResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_model_roles_can_supply_an_answer_when_explicit(self):
+        for role in ("assistant", "model", "system", "user", None):
+            message = {"role": role, "content": "fixture"}
+            native = {"type": "message", "role": role, "stop_reason": "end_turn",
+                      "content": [{"type": "text", "text": "fixture"}]}
+            output = {"type": "message", "role": role, "content": [{"type": "output_text", "text": "fixture"}]}
+            terminal = {"type": "response.completed", "response": {"status": "completed", "output": [output]}}
+            for protocol, body in (
+                ("openai", sse({"choices": [{"delta": message, "finish_reason": "stop"}]}) + b"data: [DONE]\n\n"),
+                ("openai", sse({"choices": [{"message": message, "finish_reason": "stop"}]})),
+                ("anthropic", sse(native)),
+                ("anthropic", sse({"type": "message_start", "message": {"role": role}})
+                 + sse({"type": "content_block_delta", "delta": {"text": "fixture"}})
+                 + sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+                 + sse({"type": "message_stop"})),
+                ("gemini", sse({"candidates": [{"content": {"role": role, "parts": [{"text": "fixture"}]},
+                                                "finishReason": "STOP"}]})),
+                ("responses", sse(terminal)),
+                ("responses", sse({"type": "response.output_item.added", "item": output})
+                 + sse({"type": "response.output_text.delta", "delta": "fixture"})
+                 + sse({"type": "response.completed", "response": {"status": "completed"}})),
+            ):
+                with self.subTest(role=role, protocol=protocol, start=body[:32]):
+                    finished, events = await self.measure(body, protocol=protocol)
+                    ok = role == ("model" if protocol == "gemini" else "assistant")
+                    self.assertEqual(finished["status"], "completed" if ok else "protocol_error")
+                    self.assertIs(finished["ok"], ok)
+                    self.assertEqual(raw_text(events), (body.decode(), False))
+
+    async def test_conflicting_usage_in_one_event_is_not_hidden_by_field_order(self):
+        from features.admission.reporting import build_cache_summary
+
+        a = {"input_tokens": 2, "cache_read_input_tokens": 98, "cache_creation_input_tokens": 0}
+        b = dict(a, cache_read_input_tokens=0, cache_creation_input_tokens=98)
+        for outer, nested, expected in ((a, b, None), (b, a, None), (a, a, .98), (b, b, 0.0),
+                                        ({"output_tokens": 1}, a, .98), ({"input_tokens": 2}, a, .98),
+                                        (dict(a, input_tokens=False), a, None)):
+            with self.subTest(outer=outer, nested=nested):
+                body = (sse({"type": "message_start", "usage": outer,
+                             "message": {"role": "assistant", "usage": nested}})
+                        + sse({"type": "content_block_delta", "delta": {"text": "fixture"}})
+                        + sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                               "usage": {"output_tokens": 2}})
+                        + sse({"type": "message_stop"}))
+                row, events = await self.measure(body, protocol="anthropic")
+                self.assertTrue(row["ok"])
+                self.assertEqual(raw_text(events), (body.decode(), False))
+                self.assertIs(row["cache_usage_conflict"], expected is None)
+                cache = build_cache_summary({"rounds": 1, "measurements": [
+                    dict(row, round=1, round_role="evaluated")]})["candidate"]
+                self.assertEqual(cache["reported_requests"], int(expected is not None))
+                self.assertEqual(cache["rate"], expected)
+
     async def test_chat_requires_answer_and_consistent_end_before_counting_usage(self):
         from features.admission.reporting import build_cache_summary
 

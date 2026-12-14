@@ -4,6 +4,10 @@ from typing import Any
 from features.token_usage.domain import normalize_usage, tokens
 
 
+MESSAGES_BASIS = "uncached_input_plus_cache_read_and_write"
+INCLUSIVE_BASIS = "total_input_tokens_includes_cached_tokens"
+
+
 def empty_cache_metrics() -> dict[str, Any]:
     return {
         "input_tokens": None,
@@ -46,7 +50,7 @@ def cache_usage(usage: Any, protocol: str) -> dict[str, Any]:
     if malformed or counts["invalid"] or not total:
         return {**result, "cache_status": "invalid"}
     result.update(cache_total_input_tokens=total, cache_status="unavailable",
-                  cache_rate_basis="total_input_tokens" if anthropic else "total_input_tokens_includes_cached_tokens")
+                  cache_rate_basis="total_input_tokens" if anthropic else INCLUSIVE_BASIS)
     hit = counts["cache_read_input_tokens"] if anthropic else counts["cached_tokens"]
     write = counts["cache_creation_input_tokens"] if anthropic else response_write
     if write is not None:
@@ -56,7 +60,7 @@ def cache_usage(usage: Any, protocol: str) -> dict[str, Any]:
     if not has_cache:
         return result
     if anthropic:
-        result["cache_rate_basis"] = "uncached_input_plus_cache_read_and_write"
+        result["cache_rate_basis"] = MESSAGES_BASIS
     result.update(cache_hit_input_tokens=hit, cache_hit_rate=round(hit / total, 6),
                   cache_request_hit=hit > 0, cache_request_hit_rate=1.0 if hit > 0 else 0.0,
                   cache_status="reported")
@@ -66,6 +70,48 @@ def cache_usage(usage: Any, protocol: str) -> dict[str, Any]:
 def valid_cache_counts(total, hit, write=None) -> bool:
     return (tokens(total) is not None and total > 0 and tokens(hit) is not None and hit <= total
             and (write is None or (tokens(write) is not None and write + hit <= total)))
+
+
+def merge_cache_usage(old: dict, new: dict) -> dict:
+    """Reconcile repeated input counts both within one frame and across frames."""
+    if new["cache_status"] == "not_reported":
+        return old
+    if old["cache_status"] == "not_reported":
+        return new
+    # A missing read count can be supplemented later. Never sum snapshots or
+    # clear an earlier contradiction when the final event repeats one side.
+    conflict = (old.get("cache_usage_conflict") or new.get("cache_usage_conflict")
+                or "invalid" in (old["cache_status"], new["cache_status"])
+                or old["input_tokens"] != new["input_tokens"]
+                or (old["cache_status"] == new["cache_status"] == "reported" and old != new))
+    chosen = old if (old["cache_status"] in {"reported", "invalid"}
+                     and new["cache_status"] == "unavailable") else new
+    return {**chosen, "cache_usage_conflict": True} if conflict else chosen
+
+
+def observed_protocol(formats: set[str]) -> str | None:
+    """A gateway can switch protocols. Mixed or unrecognized formats are ambiguous."""
+    wire = formats - {"usage"}
+    if wire and wire <= {"chat_delta", "chat_message"}:
+        return "openai"
+    if len(wire) == 1 and wire <= {"anthropic", "gemini", "responses"}:
+        return next(iter(wire))
+    return None
+
+
+def normal_text_finish(formats: set[str], reason: str) -> bool:
+    if not isinstance(reason, str):
+        return False
+    if not formats:  # Older measurement-only projections lack a wire format.
+        return reason.lower() in {"stop", "completed", "end_turn", "stop_sequence"}
+    protocol = observed_protocol(formats)
+    if protocol == "anthropic":
+        return reason.lower() in {"end_turn", "stop_sequence"}
+    if protocol == "gemini":
+        return reason == "STOP"
+    if protocol == "responses":
+        return reason == "completed"
+    return protocol == "openai" and reason.lower() == "stop"
 
 
 def successful_evidence(row: dict) -> bool:
@@ -92,6 +138,8 @@ def response_output(response: dict) -> tuple[str | None, bool]:
             raise ValueError("invalid_output_item")
         if item.get("type") != "message":
             continue
+        if item.get("role", "assistant") != "assistant":
+            raise ValueError("invalid_message_role")
         if response.get("status") == "completed" and item.get("status", "completed") != "completed":
             raise ValueError("inconsistent_message_status")
         if not isinstance(item.get("content"), list):

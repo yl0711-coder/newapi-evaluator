@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -385,6 +386,9 @@ class AdmissionManager:
             state, report["status"], error = "failed", "failed", str(exc)
         except (RegistryError, KeyError):
             state, report["status"], error = "failed", "failed", "任务连接已失效或改变，请重新创建任务"
+        except storage.ReportTooLarge:
+            report = self.store.get(task_id)["report"]
+            state, report["status"], error = "failed", "failed", "准入报告超过保存上限，已保留最后确认的检查点"
         except Exception:
             state, report["status"], error = "failed", "failed", "准入执行或报告保存失败"
         try:
@@ -431,10 +435,11 @@ class AdmissionManager:
                         stream = engine.run_question(run, selected, client, before_send=before_send)
                     else:
                         stream = self._single_side(pending[0], run, selected, client, before_send)
-                    async for event in stream:
-                        for safe in redactor.filter(event):
-                            safe = scrub({**safe, **metadata}, redactor.secrets)
-                            self._record(task_id, report, safe, step_id=f"{number}:{question['id']}:{event['side']}" if safe["type"] == "side_finished" else None)
+                    async with aclosing(stream):
+                        async for event in stream:
+                            for safe in redactor.filter(event):
+                                safe = scrub({**safe, **metadata}, redactor.secrets)
+                                self._record(task_id, report, safe, step_id=f"{number}:{question['id']}:{event['side']}" if safe["type"] == "side_finished" else None)
                     completed = (number - 1) * len(questions) + index
                     self._record(task_id, report, {"type": "question_finished", "question_id": question["id"], "completed_question_runs": completed,
                                                   "total_question_runs": len(questions) * run.rounds, **metadata})
