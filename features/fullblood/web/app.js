@@ -11,6 +11,7 @@
     generation_failed:'生成失败',network_error:'网络错误',timeout:'请求超时',paused:'暂停',
     skipped:'未测', unknown:'结果未确认', queued:'等待中', retry:'等待重试', running:'检测中'};
   const reasonText = {interrupted:'巡查中断', paused:'目标已暂停或变更', target_changed:'渠道连接或模型映射已变更，请重新配置',
+    recheck_failed:'复测任务异常', notice_failed:'复测通知异常',
     execution_failed:'执行异常', deadline:'本轮窗口已结束', network_error:'连接失败', timeout:'请求超时',
     invalid_response:'响应格式异常', empty_response:'没有可见回答', upstream_error:'上游返回错误',
     refused:'上游拒答', incomplete:'回答未完整结束', unexpected_output:'出现非文本调用',
@@ -58,9 +59,15 @@
       stat('糖果末行正确率',candy.value,candy.hit + ' / ' + candy.total + ' 份可判答案'),
       stat('请求异常',count(rows,['error','network_error','timeout']),count(rows,['unknown']) + ' 未确认 · ' + count(rows,['generation_failed']) + ' 生成失败'));
   }
+  function identity(sample) {
+    return [sample.name,sample.wire_model,sample.protocol].join(' · ');
+  }
+  const changed = (target,sample) => sample.name !== target.name || sample.protocol !== target.protocol ||
+    sample.wire_model !== target.wire_model;
   function matches(target) {
-    const terms = [target.name,target.channel_id,target.model,target.wire_model].join(' ').toLowerCase();
-    if (!terms.includes($('search').value.trim().toLowerCase())) return false;
+    const term = $('search').value.trim().toLowerCase();
+    if (term && ![target.channel_id,target.model,identity(target)].join(' ').toLowerCase().includes(term) &&
+        !target.samples.some(s => identity(s).toLowerCase().includes(term))) return false;
     switch ($('filter').value) {
       case 'issue': return target.samples.some(s => issue.has(s.state));
       case 'wrong': return target.samples.some(s => s.state === 'wrong');
@@ -85,7 +92,7 @@
           continue;
         }
         const b = button('',() => showSample(sample.id),sample.state);
-        b.title = stamp(slot) + ' · ' + label + ' · ' + explain(sample);
+        b.title = stamp(slot) + ' · ' + label + ' · ' + explain(sample) + ' · ' + identity(sample);
         b.setAttribute('aria-label',b.title);
         b.dataset.sample = sample.id;
         blocks.append(b);
@@ -99,7 +106,9 @@
       root.append(track);
     }
     const axis = el('div','','axis');
-    for (const i of [0,Math.floor(times.length / 2),times.length-1]) axis.append(el('span',time(times[i])));
+    for (const i of new Set([0, Math.floor(times.length / 2), times.length - 1])) {
+      axis.append(el('span',time(times[i])));
+    }
     root.append(axis);
     return root;
   }
@@ -123,6 +132,13 @@
     const begin = Math.ceil(data.start / 1800) * 1800;
     const times = [];
     for (let t=begin; t<=data.end; t+=1800) times.push(t);
+    if (!times.length) {
+      const empty = el('section','','panel empty');
+      empty.append(el('h2','这一天已没有保留的巡查时段'),
+        el('p','请改选较新的日期或查看近 24 小时。','hint'));
+      root.append(empty);
+      return;
+    }
     const visible = data.targets.filter(matches);
     if (!visible.length) {
       const empty = el('section','','panel empty');
@@ -145,6 +161,9 @@
       info.append(el('h3',target.model),el('span',target.protocol === 'responses' ? 'Responses · low' : target.protocol,'protocol'));
       if (target.wire_model !== target.model) info.append(el('p','映射至 ' + target.wire_model,'hint'));
       info.append(el('p',target.enabled ? '下次 ' + stamp(target.next_due) : '已暂停','hint'));
+      if (target.samples.some(s => changed(target,s))) {
+        info.append(el('p','含旧配置记录，比例按所选时段合计。查看色块可核对当时的渠道和型号。','hint'));
+      }
       const last = target.samples.at(-1);
       if (last?.reason === 'target_changed') info.append(el('p','连接已变化，请重新配置','error'));
       info.append(button(target.enabled ? '暂停' : '恢复', e => changeTarget(target,e.currentTarget)));
@@ -152,6 +171,7 @@
       row.append(info,drawTracks(target,times),art);
       groups.get(target.channel_id).append(row);
       const sample = target.samples.filter(s => s.question_id === currentArt && ['generated','review'].includes(s.state)).at(-1);
+      if (sample && changed(target,sample)) art.append(el('small','当时为 ' + identity(sample),'hint'));
       thumbnail(art,sample);
     }
   }
@@ -166,7 +186,7 @@
       if (version !== historyVersion) return;
       data = result;
       warn();
-      $('date').min = day(data.now - 7*86400);
+      $('date').min = day(Math.ceil((data.now - 7*86400) / 1800) * 1800);
       $('date').max = day(data.now);
       $('rolling').setAttribute('aria-pressed',String(!date));
       $('as-of').textContent = (date || '近 24 小时') + ' · ' + time(data.now) + ' 更新';
@@ -199,7 +219,7 @@
       if (!dialog.open || version !== dialogVersion) return;
       $('detail-title').textContent = sample.name + ' · ' + questions[sample.question_id];
       const timing = sample.elapsed_ms == null ? '无耗时' : (sample.elapsed_ms / 1000).toFixed(2) + ' 秒';
-      root.replaceChildren(el('strong', sample.wire_model + ' · ' + stamp(sample.slot),'detail-name'),
+      root.replaceChildren(el('strong', sample.wire_model + ' · ' + sample.protocol + ' · ' + stamp(sample.slot),'detail-name'),
         el('p',explain(sample) + ' · ' + sample.attempts + ' 次请求 · ' + timing,'hint'));
       if (sample.question_id !== 'candy' && sample.answer) {
         const picture = el('div');
@@ -234,7 +254,8 @@
       for (const {target,sample:item} of rows.splice(0,8)) {
         const tile = el('article');
         const box = el('div');
-        tile.append(el('strong',target.name + ' · ' + target.model),el('p',explain(item),'hint'),box,
+        tile.append(el('strong',item.name + ' · ' + target.model),
+          el('p',item.wire_model + ' · ' + item.protocol + ' · ' + explain(item),'hint'),box,
           button('查看完整回答',() => showSample(item.id)));
         grid.append(tile);
         if (item.attempts) api('samples/' + item.id).then(detail => {

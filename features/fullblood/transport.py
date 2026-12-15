@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 
 import httpx
 
@@ -12,6 +13,7 @@ from features.admission import main as engine
 from shared.channel_protocol import SECRET_PATTERN
 from shared.network import SocketEgressDenied, guarded_transport, socket_egress_denied
 from shared.redaction import scrub
+from shared.registry import RegistryError
 
 from . import domain
 
@@ -107,19 +109,35 @@ def parse(raw, secrets, protocol="responses"):
         return "invalid_response", ""
 
 
+def _endpoint(config):
+    url = engine.endpoint_url(config)
+    if config.protocol == "gemini":
+        return url.removesuffix(":streamGenerateContent?alt=sse") + ":generateContent"
+    return url
+
+
+def wire_key(registry, channel):
+    """Deduplicate effective requests without changing the frozen raw connection identity."""
+    config = engine.EndpointConfig(**channel)
+    try:
+        url = str(httpx.URL(_endpoint(config)))
+    except (ValueError, httpx.InvalidURL, UnicodeError):
+        raise RegistryError("模型请求地址无效，请检查渠道配置") from None
+    connection = registry.connection_fingerprint({"base_url": url, "api_key": config.api_key})
+    return domain.fingerprint([connection, config.model])
+
+
 def request_parts(channel, question):
     config = engine.EndpointConfig(**channel)
     if config.protocol != channel["protocol"]:
         raise ValueError("模型与协议不匹配")
-    url = engine.endpoint_url(config)
+    url = _endpoint(config)
     headers = {**engine.build_headers(config), "Accept": "application/json", "Accept-Encoding": "identity"}
     if config.protocol == "responses":
         return url, headers, payload(config.model, question)
     # All checks are stand-alone, with no extra system prompt.
     body = engine.build_payload(config, {**question, "difficulty": "drawing"})
-    if config.protocol == "gemini":
-        url = url.removesuffix(":streamGenerateContent?alt=sse") + ":generateContent"
-    else:
+    if config.protocol != "gemini":
         body["stream"] = False
         body.pop("stream_options", None)
         if question.get("difficulty") == "modeltrace":
@@ -145,7 +163,14 @@ async def send(channel, question, before_send):
                         return "response_too_large", ""
                     raw.extend(part)
                 return parse(raw, [channel["api_key"]], channel["protocol"])
-    except (EgressDenied, SocketEgressDenied):
+    except EgressDenied as exc:
+        # The shared preflight wraps a transient lookup failure in the same
+        # exception as a policy block. Only the former is safe to retry.
+        reason = exc.__cause__
+        if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
+            return "network_error", ""
+        return "egress_denied", ""
+    except SocketEgressDenied:
         return "egress_denied", ""
     except (asyncio.TimeoutError, httpx.TimeoutException):
         return "timeout", ""

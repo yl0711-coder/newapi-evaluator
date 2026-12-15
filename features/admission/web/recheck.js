@@ -9,22 +9,40 @@ window.RecheckOffer = (() => {
   }
   const api = (id, op, body) => Workbench.api('/api/fullblood/admissions/' + id + '/' + op,
     body ? {method:'POST',body:JSON.stringify(body)} : {});
-  function link(id) {
+  const links = new Map();
+  function eligible(job) {
+    return available && job?.state === 'succeeded' && job.single_side !== 'reference' &&
+      job.report && !job.report_removed;
+  }
+  function showNotice(task, message) {
+    if (selected?.id === task && eligible(selected)) $('recheck-link').textContent = message;
+  }
+  function link(task, id) {
+    links.set(task, id);
+    if (links.size > 100) links.delete(links.keys().next().value);
+    if (selected?.id !== task || !eligible(selected)) return;
     const a = Workbench.node('a','查看绘图复测 #' + id);
     a.href = '/fullblood/#recheck=' + id;
     $('recheck-link').replaceChildren(a);
   }
   function select(job) {
+    const changed = selected?.id !== job?.id;
+    const valid = eligible(job);
+    if (changed || !valid) $('recheck-link').replaceChildren();
     selected = job;
-    $('ask-recheck').hidden = !(available && job?.state === 'succeeded' && job.single_side !== 'reference' && job.report);
+    $('ask-recheck').hidden = !valid;
+    if (job?.report_removed) links.delete(job.id);
+    if (valid && links.has(job.id) && !$('recheck-link').firstChild) link(job.id, links.get(job.id));
   }
-  async function ask(id) {
-    if (!available || busy || modal.open) return;
+  async function ask(id, automatic = false) {
+    if (!available || busy || modal.open || current) return;
     busy = true;
     try {
       const offer = await api(id,'offer');
       pending.delete(id); persist();
-      if (offer.existing) return link(offer.existing);
+      if (offer.task_id !== id) throw new Error('复测任务编号不一致，请刷新。');
+      if (offer.existing) return link(id, offer.existing);
+      if (!automatic && (selected?.id !== id || !eligible(selected))) return;
       current = offer;
       $('recheck-target').textContent = '任务 #' + id + ' · ' + offer.model + ' · ' + offer.protocol +
         (offer.registry_id ? ' · 公共渠道 #' + offer.registry_id : ' · 临时密钥仅保留到复测结束，服务重启需补原 Key');
@@ -43,7 +61,7 @@ window.RecheckOffer = (() => {
       $('recheck-accept').checked = false;
       $('schedule-recheck').disabled = true;
       modal.showModal();
-    } catch(e) { $('recheck-link').textContent = e.message; pending.delete(id); persist(); }
+    } catch(e) { showNotice(id, e.message); pending.delete(id); persist(); }
     finally { busy = false; }
   }
   $('ask-recheck').onclick = () => { if (selected) ask(selected.id); };
@@ -51,8 +69,9 @@ window.RecheckOffer = (() => {
   modal.oncancel = e => { if (busy) e.preventDefault(); };
   modal.onclose = () => {
     $('recheck-key').value = '';
-    if (current) api(current.task_id,'decline',{}).catch(() => {
-      $('recheck-link').textContent = '未确认释放，临时 Key 最多保留 30 分钟。';
+    const task = current?.task_id;
+    if (task) api(task,'decline',{}).catch(() => {
+      showNotice(task, '未确认释放，临时 Key 最多保留 30 分钟。');
     });
     current = null;
   };
@@ -66,7 +85,8 @@ window.RecheckOffer = (() => {
     try {
       const item = await api(current.task_id,'recheck',{fingerprint:current.fingerprint,confirm_live:true,
         confirm_local:current.delivery === 'none',...(key ? {api_key:key} : {})});
-      link(item.id);
+      if (item.task_id !== current.task_id) throw new Error('预约结果与任务不一致，请刷新核对。');
+      link(item.task_id, item.id);
       current = null;
       modal.close();
     } catch(e) {
@@ -83,7 +103,7 @@ window.RecheckOffer = (() => {
     if (!available || modal.open || busy) return;
     for (const job of jobs) {
       if (!pending.has(job.id)) continue;
-      if (job.state === 'succeeded') { ask(job.id); break; }
+      if (job.state === 'succeeded') { ask(job.id, true); break; }
       if (['cancelled','failed'].includes(job.state)) { pending.delete(job.id); persist(); }
     }
   }};

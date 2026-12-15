@@ -30,7 +30,7 @@ class FullBlood:
         self.clock, self.sender = clock, sender
         self.worker = self.writer = None
         config = feishu.Config.load()
-        self.ledger = Ledger(self.store, clock, config.table_destination)
+        self.ledger = Ledger(self.store, clock, config.table_destination, self.catalog)
         self.publisher = Publisher(self.ledger, feishu.Client(config))
         self.rechecks = Rechecks(self.store, self.ledger, registry, clock, sender)
         self.last_error = ""
@@ -88,20 +88,31 @@ class FullBlood:
         with self.registry.connect() as conn:
             conn.execute("BEGIN IMMEDIATE" if preview is not None else "BEGIN")
             existing = {(t["channel_id"], t["model"]): t for t in self.store.targets()}
-            plans, aliases = [], set()
+            # Resolve active peers under the same Registry lock as the preview/confirmation.
+            # Keep the original alias check across protocols as well as the actual wire address.
+            aliases = defaultdict(set)
+            for owner, active in existing.items():
+                if not active["enabled"]:
+                    continue
+                aliases[active["target_key"]].add(owner)
+                try:
+                    channel = self._current(active, conn)
+                except (KeyError, RegistryError):
+                    continue  # Its frozen identity cannot receive a permit.
+                aliases[transport.wire_key(self.registry, channel)].add(owner)
+            plans = []
             for channel_id in channel_ids:
                 for model in models:
-                    plan, _ = self._binding(channel_id, model, conn)
+                    plan, channel = self._binding(channel_id, model, conn)
                     old = existing.get((channel_id, model))
                     plan.update(revision=old["revision"] if old else 0,
                                 action="add" if not old else "rebind" if old["identity"] != plan["identity"]
                                 else "keep" if old["enabled"] else "resume")
-                    alias = plan["target_key"]
-                    if alias in aliases or any(t["enabled"] and t["target_key"] == alias
-                                               and (t["channel_id"], t["model"]) != (channel_id, model)
-                                               for t in existing.values()):
-                        raise Conflict("同一连接的实际请求模型重复，请检查渠道及模型映射")
-                    aliases.add(alias)
+                    owner = (channel_id, model)
+                    for alias in {plan["target_key"], transport.wire_key(self.registry, channel)}:
+                        if aliases[alias] - {owner}:
+                            raise Conflict("同一连接的实际请求模型重复，请检查渠道及模型映射")
+                        aliases[alias].add(owner)
                     plans.append(plan)
             enabled = sum(bool(t["enabled"]) for t in existing.values())
             added = sum(not existing.get((p["channel_id"], p["model"]), {}).get("enabled") for p in plans)
@@ -131,8 +142,8 @@ class FullBlood:
         # Use the same lock order as configuration. Pause/rebind invalidates all older permits.
         with self.registry.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._current(row["target"], conn)
-            if not self.store.permit(row["sample_id"], self.clock()):
+            channel = self._current(row["target"], conn)
+            if not self.store.permit(row["sample_id"], self.clock(), transport.wire_key(self.registry, channel)):
                 raise NotSent()
 
     async def _question(self, row):
@@ -206,7 +217,11 @@ class FullBlood:
             self.publisher.recover()
             self.started = True
         self.last_tick = now
-        self.rechecks.tick(now)
+        followup_error = self.rechecks.tick(now)
+        if followup_error:
+            self.last_error = followup_error
+        elif self.last_error in {"recheck_failed", "notice_failed"}:
+            self.last_error = ""
         from features.admission import api as admission
         manager = admission.app.state.admission_manager
         if manager and manager.registry is self.registry:
@@ -229,7 +244,7 @@ class FullBlood:
             self.worker = None
         rows = self.store.claim(now)
         if rows:
-            self.last_error = ""
+            self.last_error = followup_error
             self.worker = asyncio.create_task(self._run(rows), name="fullblood-round")
 
     async def stop(self):

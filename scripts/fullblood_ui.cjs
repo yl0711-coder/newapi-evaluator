@@ -13,7 +13,9 @@ let app, exit, browser, page, mockRequests=0, phase='start', failed, requestsBlo
 const errors=[], pixels={};
 const timeout=setTimeout(()=>{failed='timeout';app?.kill('SIGTERM');browser?.close().catch(()=>{});},175000);
 async function screenshot(name,options={}) {
-  await page.screenshot({path:path.join(data,name+'.png'),...options});
+  // Exercise original text in memory only, including in diagnostic captures.
+  const mask = page.locator('pre:visible,textarea:visible,input[type=password]:visible,#candidate-url:visible,#candidate-key:visible');
+  await page.screenshot({path:path.join(data,name+'.png'),...options,mask:[mask],maskColor:'#d9e6de'});
 }
 async function animation(figure,name) {
   await figure.scrollIntoViewIfNeeded();
@@ -167,7 +169,11 @@ async function animation(figure,name) {
   await first.locator('.blocks').last().locator('button').last().click();
   await $('#detail details[open] pre').waitFor();
   assert((await $('#detail details[open] pre').innerText()).includes('论证'));
-  await $('#detail summary').first().click();await screenshot('candy-answer');
+  await $('#detail summary').first().click();
+  assert((await $('#detail details').first().locator('pre').innerText()).trim().length>0);
+  for(const summary of await $('#detail details summary').all()) await summary.click();
+  assert.equal(await $('#detail pre:visible').count(),0);
+  await screenshot('candy-answer');
   await $('#detail [data-close]').click();
   for(const width of [900,390]){
     phase='responsive-'+width;
@@ -185,6 +191,36 @@ async function animation(figure,name) {
   await page.waitForFunction(()=>document.querySelector('#rolling').getAttribute('aria-pressed')==='false');
   await $('#rolling').click();
   await page.waitForFunction(()=>document.querySelector('#rolling').getAttribute('aria-pressed')==='true');
+  phase='date-expiry-and-rebind';
+  const historyURL=base+'/api/fullblood/history*';
+  const snapshot=await request('/api/fullblood/history');
+  const before=snapshot.targets[0], saved=before.samples.at(-1);
+  const late=initial.now+8*3600+45*60;
+  const simulateHistory=route=>{
+    if(new URL(route.request().url()).searchParams.has('date')){
+      return route.fulfill({json:{...snapshot,now:late,start:late-7*86400,end:late-7*86400+899,targets:[]}});
+    }
+    return route.fulfill({json:{...snapshot,targets:[{...before,name:'合成改名',wire_model:'new-mapping',protocol:'openai'},
+      ...snapshot.targets.slice(1)]}});
+  };
+  await page.route(historyURL,simulateHistory);
+  await $('#date').fill(yesterday);
+  await $('#channels .empty').getByText(/已没有保留的巡查时段/).waitFor();
+  assert.equal(await $('#date').getAttribute('min'),new Date((initial.now+28800-6*86400)*1000).toISOString().slice(0,10));
+  await $('#rolling').click();
+  await first.getByText(/含旧配置记录/).waitFor();
+  assert((await first.locator('.art small').innerText()).includes(saved.wire_model));
+  const oldBlock=first.locator('.blocks').first().locator('button').last();
+  assert((await oldBlock.getAttribute('title')).includes(saved.name+' · '+saved.wire_model+' · '+saved.protocol));
+  await oldBlock.click();
+  await $('#detail .compare').click();
+  const gallery=$('#detail .gallery article').first();
+  assert((await gallery.locator('strong').innerText()).startsWith(saved.name));
+  assert((await gallery.locator('p').innerText()).includes(saved.wire_model+' · '+saved.protocol));
+  await $('#detail [data-close]').click();
+  await page.unroute(historyURL,simulateHistory);
+  await $('#rolling').click();
+  await first.getByText(/含旧配置记录/).waitFor({state:'hidden'});
   await byText('暂停').first().click();await byText('恢复').click();
   await $('#confirm').check();await $('#enable').click();
   await $('#settings').waitFor({state:'hidden'});await byText('暂停').nth(3).waitFor();
@@ -229,7 +265,7 @@ async function animation(figure,name) {
   await $('#reference-id').selectOption('2');await $('#rounds').selectOption('1');
   await $('#drawing-probe').check();await $('#offer-recheck').check();
   assert((await $('#drawing-budget').innerText()).includes('增加 4 次请求'));
-  await page.screenshot({path:path.join(data,'admission-options.png'),mask:[$('#candidate-key'),$('#candidate-url')],maskColor:'#d9e6de'});
+  await screenshot('admission-options');
   const created=page.waitForResponse(r=>r.url().endsWith('/admission/api/jobs') && r.request().method()==='POST');
   await $('#start').click();
   assert.equal((await created).status(),202);
@@ -241,7 +277,7 @@ async function animation(figure,name) {
   assert(await $('#schedule-recheck').isDisabled());
   assert.match(await $('#recheck-cost').innerText(),/常规 5 次请求，最多 11 次、34816/);
   assert.match(await $('#recheck-trace').innerText(),/ModelTrace v6/);
-  await page.screenshot({path:path.join(data,'recheck-offer.png'),mask:[$('#candidate-url')],maskColor:'#9baaa3'});
+  await screenshot('recheck-offer');
   await $('#recheck-accept').check();await $('#schedule-recheck').click();
   await $('#recheck-link a').waitFor();
   phase='admission-art';
@@ -281,6 +317,36 @@ async function animation(figure,name) {
   const history=await request('/admission/api/reports/'+json.id);
   assert.equal(history.run_id,json.run_id);
   assert.equal(history.questions.length,8);
+  phase='task-bound-offer';
+  const task=(await (await created).json()).id;
+  assert(Number.isSafeInteger(task));
+  const originalLink=await $('#recheck-link a').getAttribute('href');
+  const switched=await page.evaluate(async task=>{
+    const a={id:task,state:'succeeded',report:{}}, b={...a,id:task+100};
+    const view=window.RecheckOffer, link=document.getElementById('recheck-link');
+    const results=[];
+    view.select(b); results.push(!link.firstChild);
+    view.select(a); results.push(!!link.firstChild);
+    view.select(null); results.push(!link.firstChild && document.getElementById('ask-recheck').hidden);
+    const remote=Workbench.api;
+    try {
+      let release;
+      Workbench.api=()=>new Promise(resolve=>{release=resolve});
+      view.select(a);
+      document.getElementById('ask-recheck').click();
+      view.select(b);
+      release({task_id:a.id,existing:999});
+      await Promise.resolve();
+      results.push(!link.firstChild && !document.getElementById('recheck-offer').open);
+      view.select({...a,report_removed:true});
+      results.push(!link.firstChild && document.getElementById('ask-recheck').hidden);
+    } finally { Workbench.api=remote; view.select(a); }
+    return results;
+  },task);
+  assert.deepEqual(switched,[true,true,true,true,true]);
+  await $('#ask-recheck').click();
+  await $('#recheck-link a').waitFor();
+  assert.equal(await $('#recheck-link a').getAttribute('href'),originalLink);
   phase='scheduled-followup';
   await $('#recheck-link a').click();
   await $('#review-body').getByText(/已预约/).waitFor();

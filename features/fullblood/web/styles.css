@@ -47,7 +47,7 @@
 .running,.retry,.queued { background:#4d8ac0; }
 .skipped,.legend .unknown { background:#a7afa8; }
 .axis { margin:6px 73px 0 60px; display:flex; justify-content:space-between; font-size:11px; color:var(--muted); }
-.art { text-align:center; min-width:0; }
+.art { text-align:center; min-width:0; overflow-wrap:anywhere; }
 .art .open-art { padding:0; display:block; width:100%; background:transparent; color:var(--accent); font-size:12px; border:0; }
 .art .drawing-preview { gap:4px; }
 .art .drawing-preview img { cursor:zoom-in; }

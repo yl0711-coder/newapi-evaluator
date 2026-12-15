@@ -12,7 +12,7 @@ from features.model_coverage.catalog import model_name
 from features.stability.app.scheduler import probe_semaphore
 from shared.registry import RegistryError, Conflict, normalize
 
-from . import domain, feishu, modeltrace, trace_runner
+from . import domain, feishu, modeltrace, trace_runner, transport
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rechecks(
@@ -162,18 +162,26 @@ class Rechecks:
             raise Conflict("飞书未配置，请先配置或明确同意只在工作台查看")
         connection = cfg["candidate_identity"]
         registry_id = preview["registry_id"]
-        if not registry_id:
-            secret = self._validate(candidate["base_url"], secret or manager.offered_key(task_id) or "", connection)
-        name = display(candidate["name"], [secret] if secret else []) or f"候选任务 #{task_id}"
+        if registry_id:
+            secret = self.registry.resolve(registry_id)["api_key"]
+        secret = self._validate(candidate["base_url"], secret or manager.offered_key(task_id) or "", connection)
+        wire = transport.wire_key(self.registry, {**candidate, "api_key": secret})
+        name = display(candidate["name"], [secret]) or f"候选任务 #{task_id}"
         now = self.clock()
         due = now + domain.INTERVAL
         results = [dict(q, answer="", state="queued", reason="", attempts=0) for q in domain.DRAWINGS]
         trace = modeltrace.initial(modeltrace.profile(candidate["model"], candidate["protocol"]))
         target = domain.fingerprint([connection, candidate["model"]])
         with self.store.connect(True) as db:
-            if db.execute("""SELECT 1 FROM rechecks WHERE target=? AND
-                    state IN ('scheduled','waiting_credentials','running')""", (target,)).fetchone():
-                raise Conflict("同一连接和模型已有待执行的复测")
+            # Test the supplied key against each frozen URL. This also covers old rows and
+            # reservations waiting for the original secret after a restart, without persisting it.
+            for peer in db.execute("""SELECT target,base_url,model,protocol,connection FROM rechecks
+                    WHERE model=? AND state IN ('scheduled','waiting_credentials','running')""",
+                                   (candidate["model"],)):
+                other = {**peer, "api_key": secret}
+                same_key = hmac.compare_digest(self.registry.connection_fingerprint(other), peer["connection"])
+                if peer["target"] == target or (same_key and transport.wire_key(self.registry, other) == wire):
+                    raise Conflict("同一连接和模型已有待执行的复测")
             key = db.execute("""INSERT INTO rechecks(task_id,run,target,name,base_url,model,protocol,connection,
                 registry_id,created,due,contract,state,results,destination,delivery,trace)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'scheduled',?,?,?,?)""",
@@ -342,7 +350,10 @@ class Rechecks:
 
     async def _notify(self, key):
         with self.store.connect(True) as db:
-            row = self._get(db, key)
+            try:
+                row = self._get(db, key)
+            except KeyError:
+                return  # Pruning and the seven-day cutoff can race a queued notification.
             if row["notice"] != "pending":
                 return
             db.execute("UPDATE rechecks SET notice='sending' WHERE id=?", (key,))
@@ -365,15 +376,16 @@ class Rechecks:
                            (state, message, key))
 
     def tick(self, now):
+        error = ""
         for key, worker in list(self.workers.items()):
             if worker.done():
                 self.workers.pop(key)
-                if not worker.cancelled():
-                    worker.result()
+                if not worker.cancelled() and worker.exception():
+                    error = "recheck_failed"
         if self.delivery_worker and self.delivery_worker.done():
-            if not self.delivery_worker.cancelled():
-                self.delivery_worker.result()
-            self.delivery_worker = None
+            finished, self.delivery_worker = self.delivery_worker, None
+            if not finished.cancelled() and finished.exception():
+                error = "notice_failed"
         with self.store.connect(True) as db:
             rows = db.execute("""SELECT * FROM rechecks WHERE finished IS NULL AND due<=?
                               AND state IN ('scheduled','waiting_credentials') ORDER BY due,id""", (now,)).fetchall()
@@ -394,6 +406,7 @@ class Rechecks:
                                         ORDER BY id LIMIT 1""", (now-domain.RETENTION,)).fetchone()
                 if pending:
                     self.delivery_worker = asyncio.create_task(self._notify(pending[0]), name="recheck-notice")
+        return error
 
     def prune(self, now):
         with self.store.connect(True) as db:

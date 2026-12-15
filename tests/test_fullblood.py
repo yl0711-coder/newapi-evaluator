@@ -167,6 +167,45 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["prompt"],domain.CANDY)
         self.assertNotIn("sample-synthetic-only",json.dumps(rows))
 
+    async def test_wire_aliases_rejected_across_plans_even_with_default_port(self):
+        s = self.service
+        ids = [self.channel["id"]]
+        for n, url in enumerate(("https://synthetic.invalid", "https://SYNTHETIC.invalid:443/v1/responses")):
+            ids.append(self.registry.save(dict(name=f"Alias {n}", base_url=url,
+                                               api_key="sample-synthetic-only"))["id"])
+        with self.assertRaises(Conflict):
+            s.configure(ids, ["gpt-6-astra"])
+        self.assertFalse(s.store.targets())
+        self.now = self.enable()["next_due"]
+        for alias in ids[1:]:
+            with self.assertRaises(Conflict):
+                self.enable(ids=[alias])
+        # A different credential is a distinct customer-selected target on the same URL.
+        other = self.registry.save(dict(name="Different key",base_url="https://synthetic.invalid",
+                                        api_key="other-synthetic-key"))
+        self.enable(ids=[other["id"]])
+        await self.cycle()
+        self.assertEqual(len(self.calls),3)
+        self.now += domain.INTERVAL
+        await self.cycle()
+        self.assertEqual(len(self.calls),9)
+        self.assertNotIn("wire_key",json.dumps(s.history()))
+
+    async def test_permit_blocks_same_wire_from_older_alias_plans(self):
+        s = self.service
+        alias = self.registry.save(dict(name="Older alias",base_url="https://synthetic.invalid/v1/responses",
+                                        api_key="sample-synthetic-only"))
+        self.now = self.enable()["next_due"]
+        # Simulate two different raw target identities already accepted by a previous checkout.
+        with self.registry.connect() as conn:
+            old,_ = s._binding(alias["id"],"gpt-6-astra",conn)
+        s.store.enable([{**old,"revision":0}],self.now-1)
+        targets = await self.cycle()
+        self.assertEqual(len(targets),2)
+        self.assertEqual(len(self.calls),3)
+        self.assertEqual(sorted(q for _,q in self.calls),sorted(q["id"] for q in domain.QUESTIONS))
+        self.assertEqual(sum(x["attempts"] for t in targets for x in t["samples"]),3)
+
     async def test_duplicate_aliases_and_mapping_change(self):
         s = self.service
         ids = {m["model"]:m["id"] for m in s.catalog.models()}
@@ -181,6 +220,29 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         targets = await self.cycle()
         self.assertFalse(self.calls)
         self.assertEqual({i["reason"] for i in targets[0]["samples"]},{"target_changed"})
+
+    async def test_history_keeps_frozen_channel_and_wire_model_after_rebind(self):
+        s = self.service
+        model = "gpt-5.5"
+        entry = next(row for row in s.catalog.models() if row["model"]==model)
+        s.catalog.bind(1,entry["id"],"before","openai")
+        self.now = self.enable([model])["next_due"]
+        old = (await self.cycle())[0]
+        self.registry.save(dict(name="Synthetic B",base_url="https://synthetic.invalid/v1"),
+                           self.channel["id"], self.channel["version"])
+        s.catalog.bind(1,entry["id"],"after","responses")
+        self.enable([model])
+        current = s.history()["targets"][0]
+        self.assertEqual((current["name"],current["wire_model"],current["protocol"]),
+                         ("Synthetic B","after","responses"))
+        self.assertEqual(len(current["samples"]),3)
+        self.assertEqual(current["samples"],old["samples"])
+        for sample in current["samples"]:
+            self.assertEqual((sample["name"],sample["wire_model"],sample["protocol"]),
+                             ("Synthetic A","before","openai"))
+            self.assertNotIn("answer",sample)
+            self.assertNotIn("prompt",sample)
+            self.assertNotIn("wire_key",sample)
 
     async def test_pause_mid_round_and_resume_requires_preview(self):
         s = self.service
@@ -214,8 +276,8 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
             rows = sum(pool.map(lambda _:s.store.claim(self.now),range(4)),[])
         self.assertEqual(len(rows),3)
         key = rows[0]["sample_id"]
-        self.assertTrue(s.store.permit(key,self.now))
-        self.assertFalse(s.store.permit(key,self.now))
+        self.assertTrue(s.store.permit(key,self.now,"synthetic-wire"))
+        self.assertFalse(s.store.permit(key,self.now,"synthetic-wire"))
         restored = Store(self.registry.directory)
         restored.recover(self.now)
         self.assertEqual(restored.detail(key,self.now)["state"],"unknown")

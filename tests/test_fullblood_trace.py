@@ -2,6 +2,7 @@
 import asyncio
 import json
 import random
+import socket
 import unittest
 from unittest.mock import patch, AsyncMock
 
@@ -117,7 +118,7 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.r.sender = sender
 
     async def test_disconnect_retry_same_probe_bounded_11_then_draw(self):
-        self.enterContext(patch.object(mt, "BACKOFF", (0, 0)))
+        self.activate(patch.object(mt, "BACKOFF", (0, 0)))
         key = await self.start_trace()
         self.provide(["network_error", "raise_timeout", "completed"] * 3)
         await self.finish(key)
@@ -175,7 +176,7 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["answer"] for p in row["results"]], [ART, ART])
 
     async def test_exhausted_network_retries_never_score_or_suppress_drawings(self):
-        self.enterContext(patch.object(mt, "BACKOFF", (0, 0)))
+        self.activate(patch.object(mt, "BACKOFF", (0, 0)))
         key = await self.start_trace()
         self.provide(["network_error"] * 3)
         with patch.object(mt, "classify") as score:
@@ -250,7 +251,7 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
 
 
     async def test_target_change_between_retry_and_send_forbids_any_later_permit(self):
-        self.enterContext(patch.object(mt, "BACKOFF", (0, 0)))
+        self.activate(patch.object(mt, "BACKOFF", (0, 0)))
         self.registry.save(dict(base_url=self.submission["base_url"], api_key=SECRET, name="Approved"))
         key = await self.start_trace()
         async def changed(channel, question, permit):
@@ -265,7 +266,7 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.r.get(key)["state"], "target_changed")
 
     async def test_connection_abort_at_transport_retries_same_input_with_one_permit_per_post(self):
-        self.enterContext(patch.object(mt, "BACKOFF", (0, 0)))
+        self.activate(patch.object(mt, "BACKOFF", (0, 0)))
         key = await self.start_trace()
         sent, samples = [], iter(synthetic())
         def reply(request):
@@ -299,22 +300,39 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.probes, ["drawing-pelican", "drawing-random"])
 
     async def test_pre_send_dns_failure_does_not_consume_paid_permit(self):
-        self.enterContext(patch.object(mt, "BACKOFF", (0, 0)))
+        self.activate(patch.object(mt, "BACKOFF", (0, 0)))
         key = await self.start_trace()
-        self.provide([])
-        next_sender = self.r.sender
-        first = True
-        async def offline(channel, question, permit):
-            nonlocal first
-            if first:
-                first = False
-                return "network_error", ""
-            return await next_sender(channel, question, permit)
-        self.r.sender = offline
-        await self.finish(key)
+        sent, samples = [], iter(synthetic())
+        def reply(request):
+            body = json.loads(request.content)
+            sent.append(body["max_tokens"])
+            text = ",".join(map(str, next(samples))) if body["max_tokens"] == 2048 else ART
+            payload = {"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}
+            return httpx.Response(200,stream=httpx.ByteStream(json.dumps(payload).encode()))
+        self.r.sender = transport.send
+        answers = [(socket.AF_INET,socket.SOCK_STREAM,6,"",("8.8.8.8",443))]
+        with patch.object(socket, "getaddrinfo", side_effect=[
+                socket.gaierror(socket.EAI_AGAIN,"synthetic temporary outage"), *[answers]*5]) as dns, patch.object(
+                transport, "guarded_transport", side_effect=lambda: httpx.MockTransport(reply)):
+            await self.finish(key)
+        self.assertEqual(dns.call_count,6)
+        self.assertEqual(sent,[2048]*3+[8192]*2)
         row = self.r.get(key)
         self.assertEqual((row["trace"]["state"], row["trace"]["requests"]), ("match", 3))
         self.assertFalse(row["trace"]["samples"][0]["attempts"][0]["sent"])
+
+    async def test_preflight_denied_never_retries_or_sends(self):
+        key = await self.start_trace()
+        self.r.sender = transport.send
+        blocked = [(socket.AF_INET,socket.SOCK_STREAM,6,"",("192.0.2.1",443))]
+        with patch.object(socket, "getaddrinfo",return_value=blocked) as dns, patch.object(
+                transport, "guarded_transport") as create:
+            await self.finish(key)
+        info = self.r.get(key)["trace"]
+        self.assertEqual((info["requests"],len(info["samples"][0]["attempts"])),(0,1))
+        self.assertEqual(info["samples"][0]["attempts"][0]["status"],"egress_denied")
+        self.assertLessEqual(dns.call_count,3)
+        create.assert_not_called()
 
 
 class SlowDrawing(unittest.IsolatedAsyncioTestCase):

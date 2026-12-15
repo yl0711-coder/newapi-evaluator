@@ -18,7 +18,7 @@ manifest.host_permissions.push('https://new.invalid/*','https://sub.invalid/*');
 fs.writeFileSync(path.join(ext,'manifest.json'),JSON.stringify(manifest));
 const source=fs.readFileSync(path.join(root,'tests/fixtures/edge_key_site.js'),'utf8');
 const writes=[],records=[],batches=[],tracking=[];
-let supported=false;
+let supported=false, releaseChoice, holdChoice, firstAttempt=true;
 const batchId='b'.repeat(32);
 const batchResponse=state=>({batch_id:batchId,done:state!=='running',
   items:batches.at(-1).candidates.map((c,i)=>({channel_id:-(i+1),task_id:101+i,state,
@@ -58,10 +58,19 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       mockRequests++;
       if(url.hostname==='eval.invalid' && url.pathname.startsWith('/api/fullblood/')){
         const op=url.pathname.split('/').at(-1), body=req.method()==='POST'?req.postDataJSON():null;
-        tracking.push({op,body});
+        const task=Number(url.pathname.split('/').at(-2));
+        tracking.push({op,body,task});
         if(op==='groups')return route.fulfill({json:{registered:body.groups.length,configured:true}});
-        if(op==='offer')return route.fulfill({json:{task_id:101,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:34816,trace_requests:3}});
-        if(op==='recheck')return route.fulfill({json:{task_id:101,id:17}});
+        if(op==='offer')return route.fulfill({json:{task_id:task,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:34816,trace_requests:3}});
+        if(op==='recheck'){
+          if(phase==='frozen-choice' && task===101 && firstAttempt){
+            firstAttempt=false;
+            await holdChoice;
+            return route.fulfill({status:409,json:{}});
+          }
+          return route.fulfill({json:{task_id:task,id:task-84}});
+        }
+        if(op==='decline')return route.fulfill({json:{task_id:task}});
         if(op==='synced')return route.fulfill({json:{channel_id:body.channel_id}});
         return route.abort();
       }
@@ -302,6 +311,14 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
     const evalPage=await browser.newPage(); await evalPage.goto('https://eval.invalid/');
     await open('new');
     await panel.locator('#track').check();
+    await panel.locator('#alias').fill('https://fixture.invalid');
+    await panel.locator('#groups input:enabled').first().check();
+    await panel.locator('#agree').check();
+    await panel.locator('#create').click();
+    await panel.getByText(/尚未新建。请检查登记信息/).waitFor();
+    assert.equal(await site.evaluate(()=>actions.created.length),0);
+    assert.equal(tracking.length,0);
+    assert(!await panel.locator('#agree').isChecked());
     await panel.locator('#alias').fill('示例渠道');
     await start(2);
     await panel.getByText(/已登记 2 个分组/).waitFor();
@@ -325,15 +342,39 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
     assert.match(await panel.locator('#follow-count').innerText(),/常规 5 次请求，最多 11 次、34816/);
     await panel.locator('#follow-confirm').click();
     await panel.getByText('复测 #17').waitFor();
+    phase='frozen-choice';
+    holdChoice=new Promise(resolve=>{releaseChoice=resolve});
+    for(const box of await panel.locator('#targets input').all())await box.check();
+    await panel.locator('#live').check();
+    await panel.locator('#test').click();
+    const choices=panel.locator('#follow-list input');
+    await panel.locator('#follow-list input:enabled').nth(1).waitFor();
+    await choices.first().check();
+    const submitting=evalPage.waitForRequest(r=>new URL(r.url()).pathname.endsWith('/101/recheck'),{timeout:6000});
+    await panel.locator('#follow-confirm').click();
+    await submitting;
+    try{
+      assert.equal(await panel.locator('#follow-list input:disabled').count(),2);
+      assert(await panel.locator('#follow-skip').isDisabled());
+      assert(await panel.locator('#follow-confirm').isDisabled());
+      await choices.nth(1).evaluate(el=>{el.checked=true;el.dispatchEvent(new Event('change'))});
+    }finally{releaseChoice()}
+    await panel.getByText(/部分预约未确认/).waitFor();
+    assert(await choices.first().isEnabled() && await choices.first().isChecked());
+    assert(await choices.nth(1).isDisabled());
+    assert.deepEqual(tracking.slice(-2).map(x=>[x.task,x.op]),[[101,'recheck'],[102,'decline']]);
+    await panel.locator('#follow-confirm').click();
+    await panel.locator('#follow-dialog').waitFor({state:'hidden'});
+    assert.deepEqual(tracking.filter(x=>x.op==='recheck').map(x=>x.task),[101,101,101]);
     assert.equal(records.length,0);
     assert.equal(await panel.locator('#pending input:checked').count(),0);
     await sync(0);
     assert.equal(records.length,1);
-    assert.deepEqual(tracking.map(x=>x.op),['groups','offer','recheck','synced']);
+    assert.deepEqual(tracking.map(x=>x.op),['groups','offer','recheck','offer','offer','recheck','decline','recheck','synced']);
     assert.equal(tracking.at(-1).body.channel_id,records[0].id);
     for(const secret of (await site.evaluate(()=>actions.created.map(t=>t.key))))assert(!JSON.stringify(tracking).includes(secret));
     assert.equal(writes.length,8);
     await evalPage.close();
-    console.log(JSON.stringify({status:'passed',checks:65,mockRequests,real_upstream_tested:false}));
+    console.log(JSON.stringify({status:'passed',checks:75,mockRequests,real_upstream_tested:false}));
   }finally{await browser.close()}
 })().catch(err=>{console.error(JSON.stringify({status:'failed',phase,error:err.name,line:err.stack?.match(/edge_key_ui.cjs:(\d+)/)?.[1]}));process.exitCode=1});

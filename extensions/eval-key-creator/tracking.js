@@ -34,6 +34,12 @@ $('track').onchange=()=>{
   update();
 };
 $('alias').oninput=()=>{ $('agree').checked=false; update(); };
+function canRegister(selected) {
+  const labels=[$('alias').value.trim(),...selected.flatMap(g=>[g.group,g.provider||''])];
+  return selected.length<=100 && labels.every(value=>value.length<=80 &&
+    /^[\p{L}\p{N}_ .()+·\-:/（）《》【】、，。＋—]*$/u.test(value) && !value.includes('://') &&
+    !/^(?:sk-|bearer |token |cli_)|\bsk-[a-z0-9_-]{16,}|\bBearer\s+\S+|(?:api[_-]?key|access_token|password|authorization)\s*[:=]\s*\S+/i.test(value));
+}
 async function registerGroups() {
   $('tracking').hidden=false;
   $('retry-track').hidden=$('skip-track').hidden=true;
@@ -41,8 +47,12 @@ async function registerGroups() {
   notice.textContent='正在登记全部新建分组，不发送密钥…';
   lockTest(true);
   try {
-    const result=await trackRequest('register','',{origin,collection,label:$('alias').value.trim(),confirm_register:true,
-      groups:pending.map(item=>({uid:item.uid,group:item.group,multiplier:Number(item.ratio),provider:item.provider||''}))});
+    const label=$('alias').value.trim();
+    const groups=pending.map(item=>({uid:item.uid,group:item.group,multiplier:Number(item.ratio),provider:item.provider||''}));
+    const fields=[origin,label,...groups.flatMap(g=>[g.group,g.provider])];
+    if(pending.some(item=>item.key && fields.some(value=>value.includes(item.key))))
+      stop('公开登记字段不能包含新建密钥。');
+    const result=await trackRequest('register','',{origin,collection,label,confirm_register:true,groups});
     if(result.registered!==pending.length) stop('登记数量不一致。');
     tracked=true;
     notice.textContent='已登记 '+result.registered+' 个分组 · '+(result.configured?'进度将同步独立多维表':'飞书未配置，当前仅记录在 Eval');
@@ -112,13 +122,16 @@ async function offerGroups(successful,items) {
 }
 async function resolveOffers(accept) {
   if(deciding || $('follow-skip').disabled) return;
+  // Freeze the entire confirmation before the first asynchronous submission.
+  const pendingChoices=decisions.filter(d=>!d.done);
+  const approved=new Set(pendingChoices.filter(d=>accept && !d.box.disabled && d.box.checked));
+  if(accept && !approved.size) return;
   deciding=true;
-  updateCost();
-  let failed=false;
-  for(const choice of decisions) {
-    if(choice.done) continue;
-    const {offer,task,box,label}=choice;
-    if(accept && box.checked && !box.disabled) {
+  $('follow-confirm').disabled=$('follow-skip').disabled=true;
+  for(const choice of pendingChoices) choice.box.disabled=true;
+  for(const choice of pendingChoices) {
+    const {offer,task,label}=choice;
+    if(approved.has(choice)) {
       try {
         const result=await trackRequest('recheck',task,{fingerprint:offer.fingerprint,confirm_live:true,
           confirm_local:offer.delivery==='none'});
@@ -128,15 +141,21 @@ async function resolveOffers(accept) {
         a.target='_blank'; a.rel='noopener noreferrer';
         $('outcomes').append(a,document.createTextNode(' '));
         label.append(document.createTextNode(' · 已预约'));
-      } catch { failed=true; continue; }
+      } catch { continue; }
     } else {
       try { await trackRequest('decline',task); }
       catch { testNotice('未确认释放，服务端临时 Key 最多保留 30 分钟。'); }
     }
-    choice.done=box.disabled=true;
+    choice.done=true;
   }
   deciding=false;
-  if(failed) {
+  $('follow-skip').disabled=false;
+  const pendingRetry=pendingChoices.filter(d=>!d.done);
+  if(pendingRetry.length) {
+    for(const choice of pendingRetry) {
+      choice.box.checked=approved.has(choice);
+      choice.box.disabled=false;
+    }
     $('follow-status').textContent='部分预约未确认。可按原任务重试，已预约的不会重复提交。';
     updateCost();
     return;

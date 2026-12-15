@@ -223,13 +223,17 @@ async def callback(request: Request):
         config = feishu.Config.load()
         if not config.interactive():
             raise ValueError()
-        async with asyncio.timeout(3):
+
+        async def read_body():
             raw = bytearray()
             async for part in request.stream():
                 if len(raw) + len(part) > 65536:
                     raise ValueError()
                 raw.extend(part)
+            return bytes(raw)
+
+        raw = await asyncio.wait_for(read_body(), timeout=3)
         service = get_service()
-        return feishu.callback(config, request.headers, bytes(raw), service.clock(), service.rechecks.review)
-    except (KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError, TimeoutError):
+        return feishu.callback(config, request.headers, raw, service.clock(), service.rechecks.review)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError, asyncio.TimeoutError):
         raise HTTPException(403, "回调未通过校验或审核状态已变化") from None

@@ -50,6 +50,10 @@ def event(key, verdict="pass", operator="ou_reviewer"):
 
 
 class FollowupFixture:
+    def activate(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -61,18 +65,18 @@ class FollowupFixture:
                                         transport=httpx.MockTransport(self.upstream))
         await self.manager.start()
         self.addAsyncCleanup(self.manager.stop)
-        self.enterContext(patch.object(admission.app.state, "admission_manager", self.manager))
-        self.enterContext(patch.object(admission, "_manager", return_value=self.manager))
-        self.enterContext(patch.object(main, "wait_between_questions", new=AsyncMock()))
-        self.enterContext(patch.object(feishu.Config, "load", return_value=CFG))
-        self.enterContext(patch.object(service, "get_registry",return_value=self.registry))
-        self.enterContext(patch.object(service, "_service",None))
+        self.activate(patch.object(admission.app.state, "admission_manager", self.manager))
+        self.activate(patch.object(admission, "_manager", return_value=self.manager))
+        self.activate(patch.object(main, "wait_between_questions", new=AsyncMock()))
+        self.activate(patch.object(feishu.Config, "load", return_value=CFG))
+        self.activate(patch.object(service, "get_registry",return_value=self.registry))
+        self.activate(patch.object(service, "_service",None))
         self.s = service.FullBlood(self.registry, clock=lambda:self.now, sender=self.send)
         service._service = self.s
         self.addAsyncCleanup(self.s.stop)
         self.r = self.s.rechecks
         self.r.notifier = self.notify
-        self.enterContext(patch.dict(os.environ, PLATFORM_USERNAME="synthetic",PLATFORM_PASSWORD="synthetic-login"))
+        self.activate(patch.dict(os.environ, PLATFORM_USERNAME="synthetic",PLATFORM_PASSWORD="synthetic-login"))
         self.app = create_app("all")
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
             base_url="http://testserver/api/fullblood/", auth=("synthetic","synthetic-login"))
@@ -114,9 +118,10 @@ class FollowupFixture:
         response = await self.client.post("http://testserver/api/ai/v1/admission/temporary",json={**self.submission,**options})
         self.assertEqual(response.status_code,202)
         task = response.json()["items"][0]["task_id"]
-        async with asyncio.timeout(5):
+        async def wait_terminal():
             while self.manager.store.queue.get(task)["state"] not in ("succeeded","failed","cancelled") or task in self.manager._active:
                 await asyncio.sleep(.01)
+        await asyncio.wait_for(wait_terminal(),timeout=5)
         self.assertEqual(self.manager.store.queue.get(task)["state"],"succeeded")
         self.s.ledger.refresh(self.manager.store)
         return task
@@ -262,6 +267,30 @@ class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.probes)
         self.assertFalse(self.r.workers)
 
+    async def test_alias_recheck_dedup_even_while_original_key_is_missing(self):
+        key = await self.scheduled()
+        self.r._release(key)
+        self.r.recover()
+        self.assertEqual(self.r.get(key)["state"], "waiting_credentials")
+        for i, url in enumerate(("https://fixture.invalid", "https://FIXTURE.invalid:443/v1/chat/completions")):
+            task = await self.submitted(idempotency_key=f"alias{i}", base_url=url)
+            preview = self.r.offer(self.manager, task)
+            with self.assertRaises(Conflict):
+                self.r.schedule(self.manager, task, fingerprint=preview["fingerprint"], confirm_live=True)
+        self.r.cancel(key)
+        new = self.r.schedule(self.manager, task, fingerprint=preview["fingerprint"], confirm_live=True)
+        self.assertNotEqual(new["id"], key)
+
+    async def test_ledger_uses_actual_forced_protocol(self):
+        task = await self.submitted(model="gpt-6-astra", protocol="openai")
+        config = self.manager.store.get(task)["configuration"]
+        self.assertEqual(config["candidate"]["protocol"], "responses")
+        for view in ("summary", "detail"):
+            rows = self.s.ledger.rows(view, scope="tested")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["protocol"], "responses")
+            self.assertIn("responses", bitable.fields(rows[0],"synthetic").values())
+
     async def test_cancel_and_repeated_plan(self):
         key = await self.scheduled()
         task = await self.submitted(idempotency_key="batchB")
@@ -297,6 +326,87 @@ class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Conflict):
             self.r.review(key,"pass","工作台")
 
+    async def test_all_groups_keep_case_and_localized_punctuation(self):
+        form = {**self.registration, "groups":[
+            {"uid":str(i)*32,"group":name,"provider":"mock","multiplier":i}
+            for i,name in enumerate(("Fast","fast","二组（备用）"),1)]}
+        for _ in range(2):
+            result = await self.client.post("ledger/groups",json=form)
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.json()["registered"],3)
+        rows = self.s.ledger.rows()
+        self.assertCountEqual([(r["group_name"],r["state"]) for r in rows],
+                              [(g["group"],"untested") for g in form["groups"]])
+        self.assertEqual(len({r["row_id"] for r in rows}),3)
+        for bad in ("https://fake.invalid","用户@example.invalid","test:api_key:sample","正文\\n"):
+            bad_group = dict(form["groups"][0],group=bad,uid="5"*32)
+            reply = await self.client.post("ledger/groups",json={**form,"collection":"a"*32,"groups":[bad_group]})
+            self.assertEqual(reply.status_code,422)
+        self.assertEqual(len(self.s.ledger.rows()),3)
+        self.assertFalse(self.sent)
+
+    async def test_no_registry_credential_in_group_or_publication(self):
+        marker = "mock" + os.urandom(14).hex()
+        ref = self.registry.save(dict(base_url="https://reference.invalid", api_key=marker, name="Ref"))
+        for field in ("label", "group", "provider"):
+            form = {**self.registration,"groups":[dict(g) for g in self.registration["groups"]]}
+            target = form if field=="label" else form["groups"][-1]
+            target[field] = "prefix" + marker
+            reply = await self.client.post("ledger/groups", json=form)
+            self.assertEqual(reply.status_code, 422)
+            self.assertNotIn(marker, reply.text)
+        with self.s.store.connect() as db:
+            for table in ("inventory", "progress", "publications"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        await self.registered()
+        with self.s.store.connect() as db:
+            before = [tuple(r) for r in db.execute("SELECT * FROM publications ORDER BY item")]
+        for reference in (None, ref["id"]):
+            body = {**self.submission, "model":"x-"+marker, "reference_channel_id":reference}
+            reply = await self.client.post("http://testserver/api/ai/v1/admission/temporary",json=body)
+            self.assertEqual(reply.status_code,422)
+            self.assertNotIn(marker, reply.text)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.s.ledger.rows("detail"))
+        self.assertTrue(all(not row["model"] for row in self.s.ledger.rows()))
+        with self.s.store.connect() as db:
+            self.assertEqual(before, [tuple(r) for r in db.execute("SELECT * FROM publications ORDER BY item")])
+        # Reuse of the original key with valid public fields must still work.
+        await self.submitted()
+
+    async def test_notice_retention_race_and_worker_failure_do_not_stop_patrol(self):
+        key = await self.scheduled()
+        await self.finish(key)
+        created = self.r.get(key)["created"]
+        with self.s.store.connect(True) as db:
+            db.execute("UPDATE rechecks SET notice='pending' WHERE id=?", (key,))
+        self.now = created+domain.RETENTION
+        self.r.tick(self.now)
+        self.assertIsNotNone(self.r.delivery_worker)
+        self.now += .01
+        await self.r.delivery_worker
+        self.assertEqual(len(self.cards),1)
+        self.r.tick(self.now)
+        self.assertIsNone(self.r.delivery_worker)
+        ch = self.registry.save(dict(base_url="https://patrol.invalid", api_key="synthetic-reference", name="Patrol"))
+        self.s.started = True
+        plan = self.s.configure([ch["id"]],["gpt-6-astra"])
+        self.s.configure([ch["id"]],["gpt-6-astra"],preview=plan["fingerprint"],confirm_live=True)
+        failed = asyncio.get_running_loop().create_future()
+        failed.set_exception(RuntimeError("fixture"))
+        self.r.delivery_worker = failed
+        self.s.ledger.destination = lambda:""
+        self.s.sender = AsyncMock(return_value=("completed", ART))
+        self.now = plan["next_due"]
+        await self.s.tick(self.now)
+        self.assertEqual(self.s.last_error, "notice_failed")
+        self.assertIsNone(self.r.delivery_worker)
+        await self.s.worker
+        self.assertEqual(self.s.sender.await_count,3)
+        await self.s.tick(self.now)
+        self.assertFalse(self.s.last_error)
+        self.assertEqual(len(self.cards),1)
+
     async def test_delivery_unconfirmed_not_resent_and_destination_is_bound(self):
         key = await self.scheduled()
         self.r.notifier = AsyncMock(side_effect=TimeoutError)
@@ -306,6 +416,33 @@ class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.r.get(key)["notice"],"unknown")
         self.r.notifier.assert_awaited_once()
         self.assertEqual(len(self.probes),2)
+
+    async def test_new_registration_replaces_only_summary_on_base_change(self):
+        from dataclasses import replace
+        old_task = await self.submitted()
+        new_cfg = replace(CFG,base="newBase")
+        self.s.ledger.destination = new_cfg.table_destination
+        writer = bitable.Publisher(self.s.ledger,feishu.Client(new_cfg))
+        self.assertIsNone(writer.claim())
+        form = {**self.registration,"collection":"9"*32,"label":"新渠道",
+                "groups":[dict(g,uid=str(i)*32) for i,g in enumerate(self.registration["groups"],3)]}
+        result = await self.client.post("ledger/groups",json=form)
+        self.assertEqual(result.status_code,200)
+        self.assertTrue(result.json()["configured"])
+        rows = self.s.ledger.rows()
+        self.assertEqual([(x["model"],x["state"]) for x in rows],[("","untested")]*2)
+        self.assertEqual(self.s.ledger.rows("detail")[0]["task_id"],old_task)
+        batch = dict(self.submission,collection=form["collection"],model="new-model",idempotency_key="batchB",
+                     candidates=[dict(self.submission["candidates"][0],stock_id="3"*32)])
+        result = await self.client.post("http://testserver/api/ai/v1/admission/temporary",json=batch)
+        self.assertEqual(result.status_code,202)
+        claims = [writer.claim() for _ in range(3)]
+        self.assertCountEqual([job["kind"] for job,row in claims],["summary","summary","detail"])
+        self.assertEqual({row["model"] for job,row in claims},{"new-model"})
+        self.assertTrue(all(row["channel"]=="新渠道" and not job["record_id"] for job,row in claims))
+        self.assertIsNone(writer.claim())
+        self.assertEqual(self.s.ledger.status()["counts"]["unbound"],1)
+        self.assertEqual(len(self.s.ledger.rows("detail")),2)
 
     async def test_mismatched_group_missing_confirmation_and_sync_wrong_key(self):
         self.assertEqual((await self.client.post("ledger/groups",json={
@@ -342,7 +479,8 @@ class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
             wrong = event(key)
             wrong["event"]["context"]["open_message_id"] = "om_wrong"
             self.assertEqual((await post(wrong)).status_code,403)
-            challenge = await post({"type":"url_verification","token":CFG.verification,"challenge":"fixture"})
+            with patch.object(asyncio, "timeout", None, create=True):
+                challenge = await post({"type":"url_verification","token":CFG.verification,"challenge":"fixture"})
             self.assertEqual(challenge.json(),{"challenge":"fixture"})
             verify = {"type":"url_verification","token":CFG.verification,"challenge":"unsigned"}
             async def unsigned(value):
@@ -493,9 +631,43 @@ class FeishuProjection(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.writer.claim())
         self.assertFalse(self.calls)
 
+    async def test_configured_after_local_only_and_inflight_switch(self):
+        from dataclasses import replace
+        for previous in ("",CFG.table_destination()):
+            with self.subTest(local=not previous):
+                self.s.ledger.destination = lambda:previous
+                code = "3" if not previous else "4"
+                group = dict(self.group,uid=code*32,group="Group"+code)
+                origin = "https://fixture.invalid"
+                self.s.ledger.register(code*32,origin,"旧登记",[group])
+                original = self.writer.claim()
+                self.assertEqual(bool(original),bool(previous))
+                cfg = replace(CFG,base="replacement"+code)
+                self.s.ledger.destination = cfg.table_destination
+                writer = bitable.Publisher(self.s.ledger,feishu.Client(cfg))
+                self.assertIsNone(writer.claim())
+                replacement = dict(group,uid="a"+code*31)
+                self.s.ledger.register("a"+code*31,origin,"新登记",[replacement])
+                if original:
+                    old,_ = original
+                    with self.s.store.connect(True) as db:
+                        self.assertEqual(db.execute("""UPDATE publications SET record_id='old'
+                            WHERE kind='summary' AND item=?""",(old["item"],)).rowcount,0)
+                job,row = writer.claim()
+                self.assertEqual((job["kind"],row["channel"],row["state"]),("summary","新登记","untested"))
+                self.assertIsNone(job["record_id"])
+                self.assertIsNone(writer.claim())
+                self.assertIsNone(self.writer.claim())
+                if original:
+                    self.assertNotEqual(old["external_id"],job["external_id"])
+                    with self.s.store.connect(True) as db:
+                        self.s.ledger._publish(db,"summary",old["item"])
+                    self.assertIsNone(writer.claim())
+
     async def test_card_content_and_fixed_destination(self):
         report = {"id":17,"task_id":13,"results":[dict(q,state="generated",answer=ART) for q in domain.DRAWINGS]}
-        message = await self.client.notify(report)
+        with patch.object(asyncio, "timeout", None, create=True):
+            message = await self.client.notify(report)
         self.assertEqual(message,domain.fingerprint("om_fixture"))
         card = json.loads(self.calls[-1][2]["content"])
         self.assertEqual(len(card["elements"][1]["actions"]),4)

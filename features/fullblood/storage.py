@@ -9,7 +9,7 @@ from shared.registry import Conflict
 from . import domain
 
 TARGET_FIELDS = "id,channel_id,name,model,wire_model,protocol,enabled,revision,next_due"
-SAMPLE_FIELDS = "id,target_id,slot,question_id,state,reason,attempts,elapsed_ms,finished_at"
+SAMPLE_FIELDS = "id,target_id,slot,question_id,state,reason,attempts,elapsed_ms,finished_at,name,wire_model,protocol"
 
 
 class Store:
@@ -43,11 +43,14 @@ class Store:
             # Older development checkouts used Responses only. No implicit re-authorization.
             for table, column, default in (("targets", "protocol", "responses"),
                                            ("targets", "target_key", ""),
-                                           ("samples", "protocol", "responses")):
+                                           ("samples", "protocol", "responses"),
+                                           ("samples", "wire_key", "")):
                 if column not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS enabled_connection_model ON targets(target_key)
                          WHERE enabled=1 AND target_key<>''""")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS unique_wire_per_slot
+                          ON samples(slot,question_id,wire_key) WHERE wire_key<>''""")
 
     @contextmanager
     def connect(self, write=False):
@@ -128,13 +131,21 @@ class Store:
                                      "slot": slot, "question": q})
         return rows
 
-    def permit(self, sample_id, now):
+    def permit(self, sample_id, now, wire_key):
+        if not wire_key:
+            raise Conflict("缺少实际发送身份")
         with self.connect(True) as db:
-            changed = db.execute("""UPDATE samples SET state='running',attempts=attempts+1,reason=''
+            # Aliases in older plans must not consume a second permit, even after a restart.
+            duplicate = db.execute("""SELECT 1 FROM samples x JOIN samples y
+                ON x.slot=y.slot AND x.question_id=y.question_id
+                WHERE x.id=? AND y.wire_key=? AND y.id!=x.id""", (sample_id, wire_key)).fetchone()
+            if duplicate:
+                raise Conflict("该时段实际端点已发送")
+            changed = db.execute("""UPDATE samples SET state='running',attempts=attempts+1,reason='',wire_key=?
                 WHERE id=? AND finished_at IS NULL AND state='queued'
                   AND attempts<? AND slot<=? AND slot+?>?
                   AND EXISTS (SELECT 1 FROM targets WHERE id=samples.target_id AND enabled=1
-                              AND revision=samples.revision)""", (sample_id, domain.ATTEMPTS, now, domain.WINDOW, now))
+                              AND revision=samples.revision)""", (wire_key, sample_id, domain.ATTEMPTS, now, domain.WINDOW, now))
             return bool(changed.rowcount)
 
     def save(self, sample_id, state, reason, now, elapsed_ms=None, answer=""):
@@ -161,7 +172,7 @@ class Store:
 
     def detail(self, sample_id, now):
         with self.connect() as db:
-            row = db.execute(f"""SELECT {SAMPLE_FIELDS},name,wire_model,protocol,prompt,answer,
+            row = db.execute(f"""SELECT {SAMPLE_FIELDS},prompt,answer,
                 (SELECT model FROM targets WHERE id=s.target_id) model,
                 (SELECT channel_id FROM targets WHERE id=s.target_id) channel_id
                 FROM samples s WHERE id=? AND slot>=?""", (sample_id, now - domain.RETENTION)).fetchone()

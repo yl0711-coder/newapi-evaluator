@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS inventory(
     label TEXT NOT NULL, grp TEXT NOT NULL, provider TEXT NOT NULL, multiplier REAL NOT NULL,
     created REAL NOT NULL, channel_id INTEGER, synced REAL, UNIQUE(collection, grouping)
 );
+CREATE INDEX IF NOT EXISTS inventory_by_grouping ON inventory(grouping,provider,grp);
 CREATE TABLE IF NOT EXISTS progress(
     id INTEGER PRIMARY KEY, grouping TEXT NOT NULL, model TEXT NOT NULL,
     stock TEXT NOT NULL REFERENCES inventory(uid), UNIQUE(grouping,model)
@@ -47,7 +48,7 @@ _PUBLIC = """i.label AS channel,i.grp AS group_name,i.provider,i.multiplier,i.cr
     a.task_id,COALESCE(a.state,'untested') AS state,a.report_id,a.ok,a.planned,a.finished,
     a.recheck_id,a.due,a.recheck,a.first,a.second,a.review,a.reviewed,a.reviewer,
     a.trace_state,a.trace_model,a.trace_valid,a.trace_requests"""
-SUMMARY = f"""SELECT p.id AS row_id,{_PUBLIC} FROM progress p JOIN inventory i ON i.uid=p.stock
+SUMMARY = f"""SELECT p.id AS row_id,{_PUBLIC} FROM progress p JOIN inventory i ON i.uid=p.stock AND i.grouping=p.grouping
     LEFT JOIN attempts a ON a.id=(SELECT MAX(id) FROM attempts WHERE pair=p.id AND stock=i.uid)"""
 DETAIL = f"""SELECT a.id AS row_id,{_PUBLIC} FROM attempts a JOIN inventory i ON i.uid=a.stock
     JOIN progress p ON p.id=a.pair"""
@@ -64,15 +65,16 @@ def _origin(value):
 
 def _label(value, limit):
     if (len(value) > limit or SECRET_PATTERN.search(value)
-            or not re.fullmatch(r"[\w .()+·\-:/\u4e00-\u9fff]*", value) or "://" in value
+            or not re.fullmatch(r"[\w .()+·\-:/（）《》【】、，。＋—\u4e00-\u9fff]*", value) or "://" in value
             or value.casefold().startswith(("sk-", "bearer ", "token ", "cli_"))):
         raise RegistryError("只能登记不含凭据和链接的渠道别名、模型与分组")
     return value.strip()
 
 
 class Ledger:
-    def __init__(self, store, clock, destination):
+    def __init__(self, store, clock, destination, catalog):
         self.store, self.clock, self.destination = store, clock, destination
+        self.catalog = catalog
         with store.connect() as db:
             db.executescript(SCHEMA)
             fields = {r[1] for r in db.execute("PRAGMA table_info(attempts)")}
@@ -82,10 +84,30 @@ class Ledger:
                     db.execute(f"ALTER TABLE attempts ADD COLUMN {field} {kind}")
 
     def _publish(self, db, kind, item):
+        if kind == "summary" and not db.execute("""SELECT 1 FROM progress p JOIN inventory i
+                ON i.uid=p.stock AND i.grouping=p.grouping WHERE p.id=?""", (item,)).fetchone():
+            return  # Superseded by an explicit registration for a different destination.
         db.execute("""INSERT INTO publications(kind,item,destination,external_id,revision) VALUES(?,?,?,?,1)
                       ON CONFLICT(kind,item) DO UPDATE SET revision=revision+1,
                       status=CASE WHEN status='sending' THEN status ELSE 'pending' END,due=0""",
                    (kind, item, self.destination(), str(uuid4())))
+
+    def _replace_stock(self, db, grouping, uid):
+        # Keep the remote identity on the same table. When the destination changes,
+        # start an untested summary without copying old model names or record IDs.
+        # Retain the original pair rows for detail/history joins. A late publisher
+        # acknowledgement can only reference the obsolete summary's item ID.
+        previous = db.execute("""SELECT p.id FROM progress p JOIN publications o
+            ON o.kind='summary' AND o.item=p.id WHERE p.grouping=? AND o.destination!=?""",
+                              (grouping, self.destination())).fetchall()
+        for (item,) in previous:
+            db.execute("UPDATE progress SET grouping=? WHERE id=?", ("retired:" + str(item), item))
+            db.execute("DELETE FROM publications WHERE kind='summary' AND item=?", (item,))
+        db.execute("UPDATE progress SET stock=? WHERE grouping=?", (uid, grouping))
+        if not db.execute("SELECT 1 FROM progress WHERE grouping=?", (grouping,)).fetchone():
+            db.execute("INSERT INTO progress(grouping,model,stock) VALUES(?,'',?)", (grouping, uid))
+        for row in db.execute("SELECT id FROM progress WHERE grouping=?", (grouping,)):
+            self._publish(db, "summary", row[0])
 
     def _change(self, db, attempt_id):
         self._publish(db, "detail", attempt_id)
@@ -98,6 +120,9 @@ class Ledger:
     def register(self, collection, origin, label, groups):
         source = _origin(origin)
         label = _label(label, 64) or "渠道 " + source[:8]
+        # Registration may publish even for an untested group. Check every group first.
+        self.catalog.reject_credentials(label, collection, origin,
+            *(g.get(field, "") for g in groups for field in ("uid", "group", "provider")))
         now = self.clock()
         with self.store.connect(True) as db:
             known = {r["uid"] for r in db.execute("SELECT uid FROM inventory WHERE collection=?", (collection,))}
@@ -106,8 +131,13 @@ class Ledger:
                 raise Conflict("登记批次不一致")
             seen = set()
             for group in groups:
-                grp, provider = _label(group["group"], 80), _label(group["provider"], 80)
-                grouping = domain.fingerprint([source, provider.casefold(), grp.casefold()])
+                grp, provider = _label(group["group"], 80), _label(group.get("provider", ""), 80)
+                # Upstream groups are case sensitive. Only reuse a legacy folded ID
+                # when its stored labels also describe this exact group.
+                legacy = domain.fingerprint([source, provider.casefold(), grp.casefold()])
+                previous = db.execute("SELECT 1 FROM inventory WHERE grouping=? AND provider=? AND grp=? LIMIT 1",
+                                      (legacy, provider, grp)).fetchone()
+                grouping = legacy if previous else domain.fingerprint(["group-v2", source, provider, grp])
                 uid = group["uid"]
                 if not grp or grouping in seen:
                     raise RegistryError("分组为空或重复")
@@ -120,17 +150,15 @@ class Ledger:
                     continue
                 db.execute("""INSERT INTO inventory(uid,collection,source,grouping,label,grp,provider,multiplier,created)
                               VALUES(?,?,?,?,?,?,?,?,?)""", (*fields, now))
-                db.execute("UPDATE progress SET stock=? WHERE grouping=?", (uid, grouping))
-                if not db.execute("SELECT 1 FROM progress WHERE grouping=?", (grouping,)).fetchone():
-                    db.execute("INSERT INTO progress(grouping,model,stock) VALUES(?,'',?)", (grouping, uid))
-                for row in db.execute("SELECT id FROM progress WHERE grouping=?", (grouping,)):
-                    self._publish(db, "summary", row[0])
+                self._replace_stock(db, grouping, uid)
         return {"registered": len(groups), "configured": bool(self.destination())}
 
     def prepare(self, body, batch, connections, reserve):
         """Bind this model to every new group, even if only one was selected for testing."""
         source = _origin(body.base_url)
         model = model_name(body.model)
+        # Do this before touching progress, reserving the batch or queuing a publication.
+        self.catalog.reject_credentials(model, body.base_url, *(c.name for c in body.candidates))
         with self.store.connect(True) as db:
             groups = {r["uid"]: dict(r) for r in db.execute("SELECT * FROM inventory WHERE collection=?",
                                                             (body.collection,))}

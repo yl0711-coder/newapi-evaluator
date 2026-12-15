@@ -230,7 +230,9 @@ async def submit_temporary(body: TemporaryBatch) -> BatchResult:
     if body.collection:
         from features.fullblood.service import get_service
         ledger = get_service().ledger
-        ids = ledger.prepare(body, batch_id, fingerprints, reserve)
+        # Keep the original idempotency digest, but record the effective protocol sent on the wire.
+        effective = body.model_copy(update={"protocol": candidates[0].protocol})
+        ids = ledger.prepare(effective, batch_id, fingerprints, reserve)
     else:
         ids = reserve()
     previous = {item["channel_id"]: item for item in store.batch(batch_id)["items"]}

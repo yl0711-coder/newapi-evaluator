@@ -112,7 +112,16 @@ class Client:
                     raise Rejected()
                 self.token, self.expires = token, time.monotonic() + max(1, min(7000, int(data.get("expire", 60)) - 60))
             headers["Authorization"] = "Bearer " + self.token
-        async with asyncio.timeout(15), httpx.AsyncClient(
+        raw = await asyncio.wait_for(self._transfer(method, path, headers, body), timeout=15)
+        data = json.loads(raw)
+        if not isinstance(data, dict) or type(data.get("code")) is not int:
+            raise ValueError("delivery_not_confirmed")
+        if data["code"] != 0:
+            raise Rejected()
+        return data.get("data") if auth else data
+
+    async def _transfer(self, method, path, headers, body):
+        async with httpx.AsyncClient(
                 transport=self.transport or guarded_transport(), trust_env=False, timeout=12,
                 follow_redirects=False) as client:
             async with client.stream(method, ENDPOINT + path, headers=headers, json=body) as response:
@@ -123,12 +132,7 @@ class Client:
                     if len(raw) + len(part) > 256 * 1024:
                         raise ValueError("response_too_large")
                     raw.extend(part)
-        data = json.loads(raw)
-        if not isinstance(data, dict) or type(data.get("code")) is not int:
-            raise ValueError("delivery_not_confirmed")
-        if data["code"] != 0:
-            raise Rejected()
-        return data.get("data") if auth else data
+                return raw
 
     async def notify(self, report):
         mode, _ = self.config.delivery()

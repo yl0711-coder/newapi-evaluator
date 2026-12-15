@@ -349,7 +349,7 @@ async function loadReportHistory() {
     for (const button of [view,download,remove]) button.type = 'button';
     view.addEventListener('click',()=>viewHistoryReport(item.id));
     download.addEventListener('click',async()=>{ try { const saved=await Workbench.api(`./api/reports/${item.id}`); Workbench.download(saved,exportFilename(saved,'technical','json')); } catch (error) { $('error').textContent = error.message; } });
-    remove.addEventListener('click',async()=>{ if (!confirm(`删除准入报告 #${item.id}？`)) return; try { await Workbench.api(`./api/reports/${item.id}`,{method:'DELETE'}); if(report?.id===item.id){report=null;renderedReport='';$('report-panel').hidden=true;$('run-status').textContent=`报告 #${item.id} 已删除。`;selectedJobId=null;queueGeneration++;} await loadReportHistory(); } catch (error) { $('error').textContent = error.message; } });
+    remove.addEventListener('click',async()=>{ if (!confirm(`删除准入报告 #${item.id}？`)) return; try { await Workbench.api(`./api/reports/${item.id}`,{method:'DELETE'}); if(report?.id===item.id){report=null;renderedReport='';$('report-panel').hidden=true;$('run-status').textContent=`报告 #${item.id} 已删除。`;selectedJobId=null;RecheckOffer.select(null);queueGeneration++;} await loadReportHistory(); } catch (error) { $('error').textContent = error.message; } });
     actions.append(view,download,remove); card.append(title,Workbench.node('p',facts,'hint history-facts'),actions); return card;
   }));
 }
@@ -413,7 +413,7 @@ function renderQueue(jobs) {
       const card = Workbench.node('article','','run-card'), title = Workbench.node('h3'), facts = Workbench.node('p','','hint history-facts'), actions = Workbench.node('div','','actions');
       const view = Workbench.node('button','查看进度','secondary'), cancel = Workbench.node('button','取消任务','secondary');
       view.type = cancel.type = 'button';
-      view.addEventListener('click',async()=>{ selectedJobId=job.id; queueGeneration++; try { await loadQueue(); } catch(error) { $('error').textContent=error.message; } });
+      view.addEventListener('click',async()=>{ selectedJobId=job.id; RecheckOffer.select(null); queueGeneration++; try { await loadQueue(); } catch(error) { $('error').textContent=error.message; } });
       cancel.dataset.action='cancel';
       cancel.addEventListener('click',async()=>{ cancel.disabled=true; try { await Workbench.api(`./api/jobs/${encodeURIComponent(job.id)}/cancel`,{method:'POST'}); await loadQueue(); } catch(error) { $('error').textContent=error.message; } finally {cancel.disabled=false;} });
       const credentials = Workbench.node('div','','queue-credentials'), label = Workbench.node('label','补充临时 Key'), key = document.createElement('input'), resume = Workbench.node('button','补充并继续','secondary');
@@ -484,7 +484,7 @@ $('compare-form').addEventListener('submit',async event=>{
   try {
     const job=await Workbench.api('./api/jobs',{method:'POST',headers:{'Idempotency-Key':Workbench.requestId()},body:JSON.stringify(payload)});
     if(payload.offer_recheck) RecheckOffer.remember(job.id);
-    selectedJobId=job.id;queueGeneration++;await loadQueue();
+    selectedJobId=job.id;RecheckOffer.select(null);queueGeneration++;await loadQueue();
   } catch(error) { $('error').textContent=error.message; } finally { payload.candidate.api_key=''; $('start').disabled=false; }
 });
 

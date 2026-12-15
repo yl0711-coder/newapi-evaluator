@@ -129,6 +129,12 @@ $('agree').onchange=update;
 $('create').onclick=async()=>{
   if($('create').disabled || !$('agree').checked) return;
   const selected=groups.filter(g=>g.box.checked && !g.box.disabled);
+  if($('track').checked && !canRegister(selected)) {
+    $('agree').checked=false;
+    update();
+    show('尚未新建。请检查登记信息，最多 100 组，仅限文字、数字与常用分隔符，不得含链接或凭据。');
+    return;
+  }
   for(const node of document.querySelectorAll('#choices input,#choices button')) node.disabled=true;
   $('choices').hidden=true;
   let completed=0, skipped=0;
