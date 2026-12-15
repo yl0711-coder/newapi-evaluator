@@ -145,7 +145,7 @@ $('create').onclick=async()=>{
         continue;
       }
       if(!result.key) stop('未确认新建结果，请检查上游列表。');
-      pending.push({name,group,ratio,provider,key:result.key});
+      pending.push({name,group,ratio,provider,key:result.key,uid:crypto.randomUUID().replaceAll('-','')});
       line.remove();
       completed++;
     } catch(e) {
@@ -187,6 +187,7 @@ function renderReview() {
   renderTargets();
   for(const id of ['name','base']) $(id).disabled=false;
   updateSync();
+  if ($('track').checked) registerGroups();
 }
 
 $('sync').onclick=async()=>{
@@ -222,6 +223,10 @@ $('sync').onclick=async()=>{
       }]);
       if(!reply.result.id) stop('Eval 未确认新增，请核对记录。其余分组未提交。');
       item.caption.textContent=item.name+' · 已新增渠道 #'+reply.result.id;
+      if (tracked) {
+        item.channelId=reply.result.id;
+        await backfill(item);
+      }
     }
     notice('本次同步结束，请查看各分组结果。');
   } catch(e) { notice(e.message); }

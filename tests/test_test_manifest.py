@@ -126,6 +126,15 @@ class TestManifestTests(unittest.TestCase):
         collection = collect_unittests()
         self.assertGreater(validated_collection_count(collection, required), 0)
 
+    def test_fullblood_admission_checks_are_required(self):
+        for plan in (admission, integrity):
+            suites = {s.suite_id:s for s in plan(sys.executable, OUTPUT)}
+            self.assertIn("--drawing-probe", suites["drawing-inspect"].command)
+            self.assertEqual(suites["fullblood-inspect"].kind,"inspect")
+            self.assertEqual(suites["fullblood-browser"].kind,"browser")
+            self.assertTrue({"tests.test_fullblood","tests.test_fullblood_followup","tests.test_fullblood_trace"} <=
+                            set(suites["workbench-python"].expected_modules))
+
     def test_daily_contract_browser_and_python_are_registered(self):
         suites = integrity(sys.executable, OUTPUT)
         by_id = {suite.suite_id: suite for suite in suites}

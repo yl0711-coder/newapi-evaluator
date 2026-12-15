@@ -1,0 +1,405 @@
+'use strict';
+const assert=require('node:assert/strict'), fs=require('node:fs'),path=require('node:path'),net=require('node:net');
+const {spawn,spawnSync}=require('node:child_process');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
+const root=fs.realpathSync(path.join(__dirname,'..')), target=process.env.EVAL_TEST_ARTIFACT_ROOT;
+if(!target || !path.isAbsolute(target))throw Error('External test root required');
+const parent=fs.realpathSync(target);
+if(parent===root || parent.startsWith(root+path.sep) || root.startsWith(parent+path.sep))throw Error('Overlapping test root');
+const data=fs.mkdtempSync(path.join(parent,'fullblood-ui-'));
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const python=process.env.PYTHON_EXECUTABLE||'python3';
+let app, exit, browser, page, mockRequests=0, phase='start', failed, requestsBlocked=0;
+const errors=[], pixels={};
+const timeout=setTimeout(()=>{failed='timeout';app?.kill('SIGTERM');browser?.close().catch(()=>{});},175000);
+async function screenshot(name,options={}) {
+  await page.screenshot({path:path.join(data,name+'.png'),...options});
+}
+async function animation(figure,name) {
+  await figure.scrollIntoViewIfNeeded();
+  const image=figure.locator('img');
+  await image.waitFor();
+  await figure.locator('button:visible').first().waitFor();
+  assert.equal(await figure.getAttribute('data-motion'),'animated');
+  const snap=async n=>image.screenshot({path:path.join(data,name+'-'+n+'.png'),animations:'allow'});
+  const measure=(from,to,threshold)=>{
+    const check=spawnSync(python,['-B','-c',
+      'from PIL import Image,ImageChops; import sys; a,b=[Image.open(f).convert("RGB") for f in sys.argv[1:3]]; assert a.size==b.size; d=ImageChops.difference(a,b); t=int(sys.argv[3]); print(sum(max(px)>t for px in d.get_flattened_data()))',
+      ...[from,to].map(n=>path.join(data,name+'-'+n+'.png')),String(threshold)],{encoding:'utf8'});
+    assert.equal(check.status,0);
+    return Number(check.stdout.trim());
+  };
+  await snap(1);
+  await delay(380);
+  await snap(2);
+  pixels[name]=measure(1,2,14);
+  assert.ok(pixels[name]>12);
+  const pause=figure.getByRole('button',{name:'定格'});
+  await pause.click();
+  await figure.getByRole('button',{name:'播放'}).waitFor();
+  await image.evaluate(img=>img.decode());
+  const frozen=await image.evaluate(img=>img.src);
+  assert(frozen.startsWith('data:image/png'));
+  await snap('paused');
+  await delay(320);
+  await snap('paused-again');
+  assert(await image.evaluate((img,src)=>img.src===src,frozen));
+  // Chromium can round antialiasing by one 8-bit step after compositor promotion.
+  assert.equal(measure('paused','paused-again',1),0);
+  await figure.getByRole('button',{name:'播放'}).click();
+  await delay(350);
+  await snap('resumed');
+  assert(await image.evaluate(img=>img.src.startsWith('data:image/svg+xml')));
+  assert.ok(measure('paused','resumed',14)>12);
+}
+(async()=>{
+  const portCheck=net.createServer();
+  await new Promise(resolve=>portCheck.listen(0,'127.0.0.1',resolve));
+  const port=portCheck.address().port;
+  await new Promise(resolve=>portCheck.close(resolve));
+  const base='http://127.0.0.1:'+port;
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>['PATH','HOME','LANG','TMPDIR'].includes(k)));
+  app=spawn(python,['-B','tests/fixtures/fullblood_app.py',String(port)],{cwd:root,env:{
+    ...env,PLATFORM_DATA_DIR:data,RELAY_LAB_DATA_DIR:data,PLATFORM_EGRESS_ALLOWLIST:'127.0.0.1',PYTHONDONTWRITEBYTECODE:'1'
+  },stdio:'ignore'});
+  exit=new Promise(resolve=>{app.once('exit',resolve);app.once('error',resolve);});
+  const request=async (url,body)=>{
+    const response=await fetch(base+url,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+    assert(response.ok);
+    return response.json();
+  };
+  const state=()=>request('/fixture/state');
+  let ready=false;
+  for(let i=0;i<100;i++) {
+    if (app.exitCode!=null) break;
+    try { if((await fetch(base+'/api/health')).ok) {ready=true;break;} } catch {}
+    await delay(100);
+  }
+  assert.ok(ready);
+  browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHANNEL?{channel:process.env.PLAYWRIGHT_CHANNEL}:{}),
+    args:['--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']});
+  page=await browser.newPage({viewport:{width:1440,height:1000},locale:'zh-CN',timezoneId:'Asia/Shanghai'});
+  page.setDefaultTimeout(9000);
+  page.on('pageerror',e=>errors.push(e.name));
+  await page.context().route('**/*',async route=>{
+    const u=new URL(route.request().url());
+    if(u.origin===base && !u.pathname.startsWith('/fixture/blocked') || ['blob:','data:'].includes(u.protocol))return route.continue();
+    requestsBlocked++;
+    return route.abort();
+  });
+  const $=s=>page.locator(s);
+  const byText=(name,root=page)=>root.getByRole('button',{name,exact:true});
+  const resize=async width=>{
+    await page.setViewportSize({width,height:width===390?844:1000});
+    await delay(180);
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'no horizontal overflow');
+  };
+  const readyArt=async selector=>{
+    for(const art of await $(selector).all()){
+      await art.scrollIntoViewIfNeeded();
+      await art.locator('figcaption').filter({hasText:/动画/}).waitFor();
+      assert.equal(await art.getAttribute('data-motion'),'animated');
+    }
+  };
+  phase='navigation';
+  await page.goto(base+'/');
+  await $('#features a[href="/fullblood/"]').click();
+  await $('#channels .empty').waitFor();
+  assert.equal((await state()).mockRequests,0);
+  phase='preview';
+  await $('#configure').click();
+  await $('#pick-channels input').nth(0).check();
+  await $('#pick-channels input').nth(1).check();
+  assert.equal(await $('#pick-models input:checked').count(),2);
+  await $('#preview').click();
+  await $('#confirmation').waitFor();
+  assert((await $('#plan-review').innerText()).includes('576'));
+  assert(await $('#enable').isDisabled());
+  assert.equal((await state()).mockRequests,0);
+  await $('#enable').scrollIntoViewIfNeeded();
+  await screenshot('budget');
+  await $('#confirm').check();
+  await $('#enable').click();
+  await $('#settings').waitFor({state:'hidden'});
+  await $('.model').nth(3).waitFor();
+  assert.equal((await state()).mockRequests,0);
+  phase='run';
+  const initial=await request('/fixture/advance/patrol',{});
+  assert.deepEqual(initial.counts,{pelican:4,random:4,candy:4,other:0,trace:0});
+  await request('/fixture/history',{});
+  await page.reload();
+  await $('.model').nth(3).waitFor();
+  assert.equal(await $('.channel').count(),2);
+  assert.equal(await $('.track').count(),12);
+  assert.deepEqual(await $('.blocks').evaluateAll(list=>[...new Set(list.map(x=>x.children.length))]),[48]);
+  phase='pelican-thumbnail';
+  const first=$('.model').first();
+  await animation(first.locator('.drawing-preview'),'smil-thumb');
+  await readyArt('.model .drawing-preview');
+  await page.evaluate(()=>window.scrollTo(0,0));
+  await screenshot('patrol-1440',{fullPage:true});
+  await first.locator('.blocks').first().locator('button').last().click();
+  phase='pelican-detail';
+  await animation($('#detail .drawing-preview'),'smil-detail');
+  await $('#detail .enlarge').click();
+  await animation($('.drawing-zoom .drawing-preview'),'smil-zoom');
+  await screenshot('pelican-zoom');
+  await byText('关闭预览').click();
+  await $('#detail .compare').click();
+  await $('#detail .gallery .drawing-preview').nth(3).waitFor();
+  await readyArt('#detail .gallery .drawing-preview');
+  await $('#detail').evaluate(e=>e.scrollTop=0);
+  const titles=await $('#detail .gallery article strong').allTextContents();
+  assert(titles[0].includes('海风') && titles[1].includes('白桦'));
+  assert.equal(titles[0].split(' · ').at(-1),titles[1].split(' · ').at(-1));
+  await screenshot('comparison');
+  await $('#detail [data-close]').click();
+  phase='script-animation';
+  await $('[data-art="drawing-random"]').click();
+  await animation(first.locator('.drawing-preview'),'script-thumb');
+  await first.locator('.open-art').click();
+  await animation($('#detail .drawing-preview'),'script-detail');
+  await $('#detail .enlarge').click();
+  await animation($('.drawing-zoom .drawing-preview'),'script-zoom');
+  await screenshot('random-zoom');
+  await page.keyboard.press('Escape');await $('#detail [data-close]').click();
+  phase='candy';
+  await first.locator('.blocks').last().locator('button').last().click();
+  await $('#detail details[open] pre').waitFor();
+  assert((await $('#detail details[open] pre').innerText()).includes('论证'));
+  await $('#detail summary').first().click();await screenshot('candy-answer');
+  await $('#detail [data-close]').click();
+  for(const width of [900,390]){
+    phase='responsive-'+width;
+    await resize(width);
+    await readyArt('.model .drawing-preview');
+    await page.evaluate(()=>window.scrollTo(0,0));
+    await screenshot('patrol-'+width,{fullPage:true});
+  }
+  await resize(1440);
+  phase='filter-and-pause';
+  await $('#search').fill('白桦');assert.equal(await $('.channel').count(),1);
+  await $('#search').fill('');
+  const yesterday=new Date((initial.now+28800-86400)*1000).toISOString().slice(0,10);
+  await $('#date').fill(yesterday);
+  await page.waitForFunction(()=>document.querySelector('#rolling').getAttribute('aria-pressed')==='false');
+  await $('#rolling').click();
+  await page.waitForFunction(()=>document.querySelector('#rolling').getAttribute('aria-pressed')==='true');
+  await byText('暂停').first().click();await byText('恢复').click();
+  await $('#confirm').check();await $('#enable').click();
+  await $('#settings').waitFor({state:'hidden'});await byText('暂停').nth(3).waitFor();
+  for(let i=4;i>0;i--){
+    await byText('暂停').first().click();
+    await page.waitForFunction(n=>[...document.querySelectorAll('.model-info button')].filter(b=>b.textContent==='暂停').length===n,i-1);
+  }
+  assert.equal((await state()).mockRequests,12);
+  phase='isolation';
+  await page.evaluate(base=>{
+    const holder=document.createElement('div');holder.id='hostile';document.body.prepend(holder);
+    const src='<svg xmlns="http://www.w3.org/2000/svg" onload="top.bad=1"><circle r="9"/>'+
+      '<image href="https://outside.invalid/pixel"/><foreignObject><iframe src="'+base+'/fixture/blocked"></iframe></foreignObject>'+
+      '<style>@import "https://outside.invalid/style";</style></svg>'+
+      '<script>try{parent.document.body.textContent="bad"}catch{};try{fetch("'+base+'/fixture/blocked")}catch{};'+
+      'try{fetch("https://outside.invalid/no")}catch{};try{importScripts("https://outside.invalid/test")}catch{};</script>';
+    DrawingPreview.mount(holder,src);
+  },base);
+  await $('#hostile').scrollIntoViewIfNeeded();
+  await $('#hostile [data-motion=static]').waitFor();
+  assert(await page.evaluate(()=>!window.bad && !document.querySelector('#hostile svg') &&
+    !/onload|<script|<image|<iframe|outside\.invalid/i.test(decodeURIComponent(document.querySelector('#hostile img').src))));
+  assert.equal(requestsBlocked,0);
+  phase='css-animation';
+  await page.evaluate(()=>{
+    const host=document.createElement('div');
+    host.id='css-art';host.style.width='300px';document.body.prepend(host);
+    DrawingPreview.mount(host,'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160">'+
+      '<style>@keyframes shift { from {transform: translateX(0)} to {transform: translateX(175px)} }'+
+      'circle {animation: shift 1.9s linear infinite}</style><circle cx="30" cy="80" r="22" fill="#007766"/></svg>');
+  });
+  await animation($('#css-art .drawing-preview'),'css-thumbnail');
+  phase='admission-input';
+  await page.goto(base+'/admission/');
+  assert(!(await $('#drawing-probe').isChecked()));
+  await $('#candidate-url').fill(base+'/mock/v1');await $('#candidate-name').fill('准入示例 · 合成候选');
+  await $('#candidate-key').fill('synthetic-ephemeral-003');
+  for(const id of ['candidate','reference']){
+    await $('#'+id+'-model').fill('gpt-6.2-sol');
+    await $('#'+id+'-protocol').selectOption('openai');
+  }
+  await $('#reference-id').selectOption('2');await $('#rounds').selectOption('1');
+  await $('#drawing-probe').check();await $('#offer-recheck').check();
+  assert((await $('#drawing-budget').innerText()).includes('增加 4 次请求'));
+  await page.screenshot({path:path.join(data,'admission-options.png'),mask:[$('#candidate-key'),$('#candidate-url')],maskColor:'#d9e6de'});
+  const created=page.waitForResponse(r=>r.url().endsWith('/admission/api/jobs') && r.request().method()==='POST');
+  await $('#start').click();
+  assert.equal((await created).status(),202);
+  phase='admission-finished';
+  await $('#recheck-offer').waitFor({timeout:25000});
+  assert.equal(await $('#candidate-key').inputValue(),'');
+  assert.equal((await state()).mockRequests,28);
+  assert.equal(await $('#pair-summary tr').count(),8);
+  assert(await $('#schedule-recheck').isDisabled());
+  assert.match(await $('#recheck-cost').innerText(),/常规 5 次请求，最多 11 次、34816/);
+  assert.match(await $('#recheck-trace').innerText(),/ModelTrace v6/);
+  await page.screenshot({path:path.join(data,'recheck-offer.png'),mask:[$('#candidate-url')],maskColor:'#9baaa3'});
+  await $('#recheck-accept').check();await $('#schedule-recheck').click();
+  await $('#recheck-link a').waitFor();
+  phase='admission-art';
+  const art=$('#results .drawing-preview');
+  assert.equal(await art.count(),4);
+  await animation(art.first(),'admission-static-track');
+  await art.first().locator('.enlarge').click();
+  await $('.drawing-zoom').waitFor();
+  await byText('关闭预览').click();
+  await art.first().evaluate(e=>{
+    const section=e.closest('details');
+    const parent=section || e.closest('article') || e.parentElement.parentElement.parentElement;
+    for(const details of parent.querySelectorAll('details[open]'))details.open=false;
+    e.scrollIntoView({block:'center'});
+  });
+  await screenshot('admission-pictures');
+  assert.equal((await state()).mockRequests,28);
+  phase='drawing-exports';
+  async function downloaded(id){
+    const [file]=await Promise.all([page.waitForEvent('download'),$('#'+id).click()]);
+    const content=await file.createReadStream();
+    const chunks=[];
+    for await(const chunk of content)chunks.push(chunk);
+    await file.delete();
+    const raw=Buffer.concat(chunks).toString('utf8');
+    assert(!raw.includes('synthetic-ephemeral-003'));
+    return raw;
+  }
+  const summary=await downloaded('export-html');
+  assert(!/127\.0\.0\.1|<svg|&lt;svg|requestAnimationFrame/.test(summary));
+  const technical=await downloaded('export-technical-html');
+  assert(technical.includes('&lt;svg') && technical.includes('requestAnimationFrame'));
+  assert(!/<(?:svg|script|iframe)\b/i.test(technical));
+  const json=JSON.parse(await downloaded('export-json'));
+  assert.equal(json.pairs.length,8);
+  assert.equal(json.responses.filter(r=>r.question_id.startsWith('drawing-') && r.content.includes('<svg')).length,4);
+  const history=await request('/admission/api/reports/'+json.id);
+  assert.equal(history.run_id,json.run_id);
+  assert.equal(history.questions.length,8);
+  phase='scheduled-followup';
+  await $('#recheck-link a').click();
+  await $('#review-body').getByText(/已预约/).waitFor();
+  const done=await request('/fixture/advance/follow',{});
+  assert.deepEqual(done.counts,{pelican:7,random:7,candy:4,other:12,trace:3});
+  assert.equal(done.notifications,1);
+  await byText('刷新记录').click();
+  await byText('审核通过').waitFor();
+  await $('#review-body .drawing-preview[data-motion=animated]').nth(1).waitFor();
+  await $('.trace-panel[data-verdict="inconclusive"] summary').click();
+  assert.match(await $('.trace-panel').innerText(),/有效样本 3\/3 · 3 次请求 · 未达到严格判据/);
+  assert.equal(await $('#review-body article').getByText('未确认',{exact:true}).count(),0);
+  await screenshot('review');
+  await $('.trace-panel summary').click();
+  await byText('审核通过').click();
+  await $('#review-body').getByText(/审核结果 · 通过/).waitFor();
+  await $('#review-dialog [data-close]').click();
+  assert.equal((await request('/api/registry/channels')).channels.length,2);
+  phase='ledger';
+  const registration=await request('/api/fullblood/ledger/groups',{origin:'https://synthetic.invalid',label:'初次核验',
+    groups:['默认分组','夜间分组','专用分组'].map((group,i)=>({group,uid:String(i+1).repeat(32),multiplier:0.8+i/10})),
+    collection:'a'.repeat(32),confirm_register:true});
+  assert.equal(registration.registered,3);
+  await byText('测试台账').click();
+  await $('#ledger-table tbody tr').nth(2).waitFor();
+  await $('#ledger-filter').selectOption('untested');
+  await $('#ledger-search').fill('专用');
+  await page.waitForFunction(()=>document.querySelectorAll('#ledger-table tbody tr').length===1);
+  await $('#ledger-search').fill('');
+  await $('#ledger-table tbody tr').nth(2).waitFor();
+  await byText('逐次明细').click();
+  await $('#ledger-table .empty').waitFor();
+  await byText('渠道进度').click();
+  await $('#ledger-filter').selectOption('');
+  await $('#ledger-table tbody tr').nth(2).waitFor();
+  await screenshot('untested');
+  phase='group-admission';
+  await request('/fixture/temporary',{});
+  const stock='1'.repeat(32), secret='synthetic-temporary-group-701';
+  const batch=await request('/api/ai/v1/admission/temporary',{
+    collection:'a'.repeat(32),base_url:'https://synthetic.invalid/v1',model:'synthetic-demo',
+    protocol:'openai',rounds:1,confirm_live:true,offer_recheck:true,drawing_probe:true,
+    candidates:[{stock_id:stock,name:'Eval-Test-默认分组-0.8x',api_key:secret},
+      {stock_id:'2'.repeat(32),name:'Eval-Test-夜间分组-0.9x',api_key:'synthetic-temporary-group-702'}],
+    idempotency_key:'synthetic-group-browser'});
+  let complete;
+  for(let i=0;i<100;i++){
+    complete=await request('/api/ai/v1/admission/batches/'+batch.batch_id);
+    if(complete.done)break;
+    await delay(120);
+  }
+  assert.deepEqual(complete.counts,{succeeded:2});
+  mockRequests=(await state()).mockRequests;
+  assert.equal(mockRequests,49);
+  const pathForTask='/api/fullblood/admissions/'+complete.items[0].task_id;
+  const offer=await request(pathForTask+'/offer');
+  assert.equal(offer.needs_credentials,false);
+  assert.equal(offer.trace_requests,0);
+  assert.equal(offer.max_requests,2);
+  const scheduled=await request(pathForTask+'/recheck',{confirm_live:true,fingerprint:offer.fingerprint});
+  await request('/api/fullblood/admissions/'+complete.items[1].task_id+'/decline',{});
+  const final=await request('/fixture/advance/follow',{});
+  assert.equal(final.notifications,2);
+  assert.equal(final.mockRequests,51);
+  phase='group-review';
+  await page.goto(base+'/fullblood/#recheck='+scheduled.id);
+  await byText('审核通过').click();
+  await $('#review-body').getByText(/审核结果 · 通过/).waitFor();
+  await $('#review-dialog [data-close]').click();
+  assert.equal((await request('/api/registry/channels')).channels.length,2);
+  await byText('测试台账').click();
+  const approvals=page.waitForResponse(r=>r.url().includes('/fullblood/ledger?') && new URL(r.url()).searchParams.get('scope')==='approved');
+  await $('#ledger-filter').selectOption('approved');
+  assert.equal((await (await approvals).json()).rows.length,1);
+  await page.waitForFunction(()=>document.querySelectorAll('#ledger-table tbody tr').length===1);
+  await $('#ledger-table tbody tr').getByText('默认分组',{exact:false}).waitFor();
+  assert.equal(await $('#ledger-table tbody tr').count(),1);
+  await screenshot('approved');
+  phase='manual-sync';
+  const channel=await request('/api/registry/channels',{name:'合成手选渠道',base_url:'https://synthetic.invalid/v1',
+    scope:'默认分组',api_key:secret,multiplier:0.8,status:'online'});
+  const synced=await request('/api/fullblood/ledger/groups/'+stock+'/synced',{channel_id:channel.id});
+  assert.equal(synced.channel_id,3);
+  await $('#ledger-filter').selectOption('');
+  await $('#ledger-table').getByText('已同步 #3').waitFor();
+  const grid=await $('#ledger-table').innerText();
+  assert(grid.includes('未测') && grid.includes('通过') && grid.includes('8/8') && !grid.includes(secret));
+  assert.equal(await $('#ledger-table tbody tr').count(),3);
+  await screenshot('ledger');
+  for(const width of [390,900,1440]){
+    await resize(width);
+    await screenshot('ledger-'+width);
+  }
+  await byText('逐次明细').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#ledger-table tbody tr').length===2);
+  assert((await $('#ledger-table').innerText()).includes('已同步 #3'));
+  await screenshot('ledger-details');
+  phase='historical-art';
+  await $('#ledger-table a').first().click();
+  await $('#results .drawing-preview').nth(1).waitFor();
+  assert.equal(await $('#results .drawing-preview').count(),2);
+  assert.equal(await $('#pair-summary tr').count(),8);
+  assert.equal(await $('#recheck-offer').isVisible(),false);
+  mockRequests=(await state()).mockRequests;
+  assert.equal(mockRequests,51);
+  assert.deepEqual(errors,[]);
+  assert.equal(requestsBlocked,0);
+  phase='complete';
+})().catch(e=>{
+  failed={type:e.name,line:e.stack?.match(/fullblood_ui.cjs:(\d+)/)?.[1]};
+}).finally(async()=>{
+  if(failed && page)await screenshot('diagnostic').catch(()=>{});
+  if(browser)await browser.close().catch(()=>{failed=failed||'browser cleanup';});
+  if(app) {
+    if(app.exitCode===null)app.kill('SIGTERM');
+    const stopped=await Promise.race([exit.then(()=>true),delay(6000).then(()=>false)]);
+    if(!stopped){app.kill('SIGKILL');failed=failed||'fixture cleanup';}
+  }
+  clearTimeout(timeout);
+  console.log(JSON.stringify({status:failed?'failed':'passed',phase,failed,mockRequests,requestsBlocked,errors,pixels,evidence:data}));
+  if(failed)process.exitCode=1;
+});

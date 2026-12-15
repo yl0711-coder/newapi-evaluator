@@ -9,6 +9,7 @@
   }
   const descriptions = {
     'token-usage':'配置可信双端参照，每半小时检查输入 Token 用量；查看结论、主动复测及 Monitor 结果事件。',
+    fullblood:'每半小时依次检查鹈鹕、随机骑乘和糖果题。按渠道与模型查看画作、答案和七天记录。',
     'integrity':'手动 HLwY / KBF 异步复核、官方账号白名单证据分析；结果仅作行为线索。',
     'protocol-admission':'获取上游模型列表，选择模型检测 Chat Completions、Responses 和 Claude Messages，查看各协议的支持情况。',
     'image-quality':'手动填写连接与提示词，固定请求 gpt-image-2，并排查看画面、人工评分和脱敏响应证据。',
@@ -21,7 +22,7 @@
   };
   for (const [index, feature] of data.features.entries()) {
     const card = Workbench.node('a', '', 'panel'); card.href = feature.url;
-    card.append(Workbench.node('p', `0${index + 1}`, 'eyebrow'), Workbench.node('h2', feature.name), Workbench.node('p', descriptions[feature.id], 'muted'), Workbench.node('span', '打开测试工具'));
+    card.append(Workbench.node('p', String(index + 1).padStart(2, '0'), 'eyebrow'), Workbench.node('h2', feature.name), Workbench.node('p', descriptions[feature.id], 'muted'), Workbench.node('span', '打开测试工具'));
     document.querySelector('#features').append(card);
   }
   if (!data.features.length) document.querySelector('#status').textContent = '当前仅启动公共渠道管理。';

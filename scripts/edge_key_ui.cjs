@@ -7,7 +7,7 @@ const root=path.resolve(__dirname,'..'), target=path.resolve(os.tmpdir());
 assert(!target.startsWith(root+path.sep) && target!==root);
 const temp=fs.mkdtempSync(path.join(target,'edge-create-')),ext=path.join(temp,'unpacked');
 fs.cpSync(path.join(root,'extensions/eval-key-creator'),ext,{recursive:true});
-for(const f of ['manifest.json','panel.html','panel.js','admission.js']){
+for(const f of ['manifest.json','panel.html','panel.js','admission.js','tracking.js']){
   const file=path.join(ext,f);
   fs.writeFileSync(file,fs.readFileSync(file,'utf8').replaceAll('eval.nexusapi.link','eval.invalid'));
 }
@@ -17,11 +17,11 @@ assert.deepEqual(manifest.host_permissions,['https://eval.invalid/*']);
 manifest.host_permissions.push('https://new.invalid/*','https://sub.invalid/*');
 fs.writeFileSync(path.join(ext,'manifest.json'),JSON.stringify(manifest));
 const source=fs.readFileSync(path.join(root,'tests/fixtures/edge_key_site.js'),'utf8');
-const writes=[],records=[],batches=[];
+const writes=[],records=[],batches=[],tracking=[];
 let supported=false;
 const batchId='b'.repeat(32);
 const batchResponse=state=>({batch_id:batchId,done:state!=='running',
-  items:batches.at(-1).candidates.map((c,i)=>({channel_id:-(i+1),state,
+  items:batches.at(-1).candidates.map((c,i)=>({channel_id:-(i+1),task_id:101+i,state,
     ...(state==='succeeded'?{report_id:42+i,metrics:{planned:6,ok:6}}:
         state==='cancelled'?{report_id:9+i,report_removed:true}:{})}))});
 // Exercise the real normalization, encryption and public response with synthetic inputs.
@@ -56,6 +56,15 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       if(url.protocol==='chrome-extension:')return route.continue();
       if(!['eval.invalid','new.invalid','sub.invalid'].includes(url.hostname))return route.abort();
       mockRequests++;
+      if(url.hostname==='eval.invalid' && url.pathname.startsWith('/api/fullblood/')){
+        const op=url.pathname.split('/').at(-1), body=req.method()==='POST'?req.postDataJSON():null;
+        tracking.push({op,body});
+        if(op==='groups')return route.fulfill({json:{registered:body.groups.length,configured:true}});
+        if(op==='offer')return route.fulfill({json:{task_id:101,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:34816,trace_requests:3}});
+        if(op==='recheck')return route.fulfill({json:{task_id:101,id:17}});
+        if(op==='synced')return route.fulfill({json:{channel_id:body.channel_id}});
+        return route.abort();
+      }
       if(url.hostname==='eval.invalid' && url.pathname.startsWith('/api/ai/v1/')){
         const action=url.pathname.slice('/api/ai/v1/'.length);
         if(action==='openapi.json' && req.method()==='GET')return route.fulfill({json:{paths:supported?
@@ -288,6 +297,43 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       await targetPage.close();
     }
     assert(writes.length===7 && writes.every(m=>m==='POST'));
-    console.log(JSON.stringify({status:'passed',checks:48,mockRequests,real_upstream_tested:false}));
+    assert.equal(tracking.length,0);
+    phase='new-tracked';records.length=0; supported=true;
+    const evalPage=await browser.newPage(); await evalPage.goto('https://eval.invalid/');
+    await open('new');
+    await panel.locator('#track').check();
+    await panel.locator('#alias').fill('示例渠道');
+    await start(2);
+    await panel.getByText(/已登记 2 个分组/).waitFor();
+    const inventory=tracking[0].body;
+    assert.equal(inventory.groups.length,2);
+    assert.deepEqual(Object.keys(inventory.groups[0]).sort(),['group','multiplier','provider','uid']);
+    assert.equal(inventory.label,'示例渠道');
+    await panel.locator('#targets input').first().check();
+    await panel.locator('#model').fill('sample');
+    await panel.locator('#drawing').check();
+    await panel.locator('#followup').check();
+    assert.match(await panel.locator('#estimate').innerText(),/16 次请求，含绘图 4 次/);
+    await panel.locator('#live').check(); await panel.locator('#test').click();
+    await panel.locator('#follow-list input:enabled').waitFor();
+    assert.equal(batches.at(-1).candidates.length,1);
+    assert.equal(batches.at(-1).collection,inventory.collection);
+    assert.equal(batches.at(-1).candidates[0].stock_id,inventory.groups[0].uid);
+    assert(batches.at(-1).drawing_probe && batches.at(-1).offer_recheck);
+    assert(await panel.locator('#follow-confirm').isDisabled());
+    await panel.locator('#follow-list input').first().check();
+    assert.match(await panel.locator('#follow-count').innerText(),/常规 5 次请求，最多 11 次、34816/);
+    await panel.locator('#follow-confirm').click();
+    await panel.getByText('复测 #17').waitFor();
+    assert.equal(records.length,0);
+    assert.equal(await panel.locator('#pending input:checked').count(),0);
+    await sync(0);
+    assert.equal(records.length,1);
+    assert.deepEqual(tracking.map(x=>x.op),['groups','offer','recheck','synced']);
+    assert.equal(tracking.at(-1).body.channel_id,records[0].id);
+    for(const secret of (await site.evaluate(()=>actions.created.map(t=>t.key))))assert(!JSON.stringify(tracking).includes(secret));
+    assert.equal(writes.length,8);
+    await evalPage.close();
+    console.log(JSON.stringify({status:'passed',checks:65,mockRequests,real_upstream_tested:false}));
   }finally{await browser.close()}
 })().catch(err=>{console.error(JSON.stringify({status:'failed',phase,error:err.name,line:err.stack?.match(/edge_key_ui.cjs:(\d+)/)?.[1]}));process.exitCode=1});

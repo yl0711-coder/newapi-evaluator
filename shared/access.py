@@ -23,6 +23,13 @@ def install_access(app):
 
     @app.middleware("http")
     async def access(request, call_next):
+        # Only the exact signed, encrypted Feishu POST may use the callback credential.
+        if (request.method == "POST" and request.scope.get("raw_path") == b"/api/fullblood/feishu/callback"
+                and request.scope["path"] == "/api/fullblood/feishu/callback" and not request.scope["query_string"]
+                and getattr(app.state, "mode", None) in {"all", "stability"}):
+            response = await call_next(request)
+            response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+            return response
         # Monitor's internal contract uses its own signed credential (features/model_coverage/monitor.py);
         # workbench logins are never accepted there and Monitor signatures never open the workbench.
         if request.url.path == "/internal/v1" or request.url.path.startswith("/internal/v1/"):

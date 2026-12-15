@@ -27,11 +27,17 @@
 - 返回 202 和 `batch_id`。每 2–5 秒调用 `GET /admission/batches/{batch_id}` 直到 `done=true`。检查 counts 和每个 item 的 state。rejected 表示渠道无法入队，not_submitted 表示提交中断尚未创建，按原键重试或取消。succeeded 仅表示执行结束，逐题看 metrics 的 planned、observed、ok 和 questions。双端另看 metrics.reference，候选与参照分开判断。时间单位毫秒，缺失不代表零。成功返回不保证答对。
 - `POST /admission/batches/{batch_id}/cancel` 停止整批，已发送的请求可能计费。单项使用 `POST /runs/admission/{task_id}/cancel`。普通、已存渠道批量和临时分组准入合计保留最近 100 份完整报告。第 101 份保存时移除最早一份，不影响活跃任务。删除或移除后，批次仍保留无正文的逐题指标和历史编号，`report_removed=true` 表示正文不可再打开。授权查看原有报告使用 `/admission/api/reports/{report_id}`（相对站点根），不要把报告正文复制到开发日志。
 
+## 绘图与复测
+
+普通、批量、临时准入均可传严格布尔值 `drawing_probe`，默认 false。每轮每端在原六题后追加两道绘图题，每题输出上限 8192 个 Token，总时限各 300 秒。请先核对额外请求量和费用。原六题的请求参数与幂等摘要不变。临时批次可传 `offer_recheck` 请求在成功后暂存候选 Key 等待选择，该选项本身不预约。复测由工作台鉴权的独立预览与确认接口完成。预览给出 `requests`、`max_requests`、`max_output_limit` 与 `trace_requests`。含 ModelTrace v6 和断线重试最多 11 次，详见 [满血检测](fullblood.md)。
+
 ## 临时分组准入
 
 [Edge 扩展](edge-key-creator.md) 使用 `POST /admission/temporary`。传入同一上游的 HTTPS `base_url`，以及 1 至 100 项 `candidates` 数组，每项包含非空 `name` 与 `api_key`，名称和密钥分别去重。真实凭据仅在受信任的运行环境中注入。另传 `model`、`protocol`、`rounds`、`concurrency`、`idempotency_key` 和明确授权的 `confirm_live`，语义与上述批量准入一致。不传 `channel_ids`。默认参照占位不发送，不需要预先登记任何渠道。可选 `reference_channel_id` 使用已启用的真实参照，协议与候选相同。
 
 返回 202，复用批次查询和取消接口。响应的 `items[].channel_id` 使用 -1、-2 等批内编号对应输入顺序，不可作为渠道库 ID。候选 Key 不写入渠道库或任务正文。重启后缺少凭据的任务等待原请求按相同幂等键恢复，变更密钥或参数会冲突。不要以新键重复发起结果不明的请求。报告链接为 `/admission/?report=<report_id>`，沿用工作台报告保留规则。
+
+已选择登记分组的扩展传 `collection` 和每项的 `stock_id`（各 32 位小写十六进制标识），必须与已确认的来源、组名和倍率一致。未登记不传。测试不要求先写入公共渠道，审核也不会自动写入。
 
 ## 其他操作
 

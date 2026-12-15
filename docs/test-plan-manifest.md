@@ -10,9 +10,11 @@
 
 清单只描述测试，不读取业务数据库、不加载凭据、不发真实请求。以下 `python` 指仓库支持的 Python 3.10+ 解释器；实际测试环境按候选版本安装 `requirements.txt`。查看清单使用：
 
+准入计划开发 26 组、独立 27 组。准入与完整性均包括 `drawing-inspect`、`fullblood-inspect`（各 60 秒）和 `fullblood-browser`（240 秒）。强制收集 `tests.test_fullblood`、`tests.test_fullblood_followup` 和 `tests.test_fullblood_trace`。图形检查使用仓库已登记的 Pillow 和外部 Chromium，详见[完整性清单](integrity-testing.md)。
+
 `integrity` 登记 `channel-monitor-inspect`（60秒）与 `channel-monitor-browser`（180秒），`tests.test_channel_monitor` 进入 Python 非零收集门禁。检查半小时、五次机会及退避、质量2/3轮独立计数、故障与质量统一四条保护、延迟单次连通性复测、本轮完整飞书白名单恢复和先确认补位、多渠道故障持久熔断与全集复验解除，以及管理回读、人工状态、未知请求、确认API和精确目标审计；管理及模型端均使用合成回环服务，飞书只替换外部读取传输。功能与接口见 [渠道自动启停](newapi-channel-monitor.md)。
 
-`integrity` 登记每日报告的 `daily-checks-inspect`（60秒）与 `daily-checks-browser`（180秒），`tests.test_daily_checks` 进入 Python 必需模块门禁。开发32组、独立33组；原报告和消费者回归仍全部执行。每日浏览器使用自有回环模型服务与合成飞书传输，不读真实渠道或发送外部通知。
+`integrity` 登记每日报告的 `daily-checks-inspect`（60秒）与 `daily-checks-browser`（180秒），`tests.test_daily_checks` 进入 Python 必需模块门禁。开发35组、独立36组；原报告和消费者回归仍全部执行。每日浏览器使用自有回环模型服务与合成飞书传输，不读真实渠道或发送外部通知。
 
 `admission` 及 `integrity` 登记火山单次验收的 `volcengine-admission-inspect`（60秒）与 `volcengine-admission-browser`（300秒），并要求非零收集 `tests.test_volcengine_admission`。只读检查输出固定11型号、规格和价格合同，零凭据/数据库/网络；浏览器使用隔离服务与合成传输，验证单次生成、媒体/报告、停止和只读恢复，不调用真实方舟接口。
 

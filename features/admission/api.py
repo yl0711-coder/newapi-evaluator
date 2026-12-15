@@ -20,7 +20,7 @@ from features.protocol_admission.api import app as protocol_app
 
 _feishu_tasks: set[asyncio.Task[None]] = set()
 MAX_ADMISSION_ROUNDS = 5
-MAX_REPORT_QUESTIONS = len(engine.questions_for(True))
+MAX_REPORT_QUESTIONS = len(engine.questions_for(True, True))
 MAX_REPORT_PAIRS = MAX_REPORT_QUESTIONS * MAX_ADMISSION_ROUNDS
 
 
@@ -53,6 +53,8 @@ class CompareInput(BaseModel):
     reference: AdmissionSelection
     rounds: int = Field(default=2, ge=1, le=MAX_ADMISSION_ROUNDS)
     injection_probe: bool = False
+    drawing_probe: bool = Field(default=False, strict=True)
+    offer_recheck: bool = Field(default=False, strict=True)
 
 
 class ReportEndpointInput(BaseModel):
@@ -112,6 +114,18 @@ class AdmissionReportInput(BaseModel):
     summary: dict[str, Any] = Field(default_factory=dict)
     pairs: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_REPORT_PAIRS)
     token_usage: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def drawing_allowance(self):
+        # The two extra question slots belong only to the declared drawing questions.
+        ids = {q.id for q in self.questions}
+        extra = sum(q["id"] in ids for q in engine.DRAWINGS)
+        maximum = len(engine.questions_for(True)) + extra
+        pairs = maximum * MAX_ADMISSION_ROUNDS
+        if (len(self.questions) > maximum or len(self.pairs) > pairs
+                or len(self.responses) > pairs * 2 or len(self.measurements) > pairs * 2):
+            raise ValueError("报告超过本题组的记录上限")
+        return self
 
 
 def _contains_secret_field(value: Any) -> bool:

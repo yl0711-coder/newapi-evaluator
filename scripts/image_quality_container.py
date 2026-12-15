@@ -99,6 +99,16 @@ def main():
             assert any(item["id"] == "image-quality" for item in features)
             assert b"image-form" in get("/image-quality/")
             if mode == "all":
+                assert any(item["id"] == "fullblood" for item in features)
+                assert b'id="patrol"' in get("/fullblood/")
+                assert b'DrawingPreview' in get("/assets/drawing.js")
+                assert json.loads(get("/api/fullblood/history"))["targets"] == []
+                assert json.loads(get("/api/fullblood/ledger"))["rows"] == []
+                assert json.loads(get("/api/fullblood/rechecks"))["items"] == []
+                profile = json.loads(command(["docker", "exec", active, "python", "-B", "scripts/inspect_fullblood.py"]))
+                assert profile["requests_sent"] == 0 and profile["modeltrace"]["listed"]["max_requests"] == 11
+                command(["docker", "exec", active, "python", "-B", "-m", "unittest",
+                         "tests.test_fullblood_trace.Offline.test_pinned_assets_and_upstream_strict_reference"])
                 assert any(item["id"] == "volcengine-admission" for item in features)
                 assert b"preview-panel" in get("/volcengine-admission/")
                 assert len(get("/volcengine-admission/assets/app.js")) > 100

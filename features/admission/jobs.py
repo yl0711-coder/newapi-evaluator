@@ -34,6 +34,8 @@ class AdmissionManager:
         self.on_submit = on_submit
         self.budget_seconds = budget_seconds
         self._credentials: dict[int, str] = {}
+        self._offer_requested: set[int] = set()
+        self._offers: dict[int, tuple[str, asyncio.TimerHandle]] = {}
         self._wake = asyncio.Event()
         self._consumer = None
         self._active = {}
@@ -83,6 +85,9 @@ class AdmissionManager:
         await asyncio.gather(*self._active.values(), return_exceptions=True)
         self._active.clear()
         self._credentials.clear()
+        self._offer_requested.clear()
+        for task_id in list(self._offers):
+            self.release_offer(task_id)
         if self.store.path.exists():
             self.store.recover()
         if self._lock is not None:
@@ -167,6 +172,7 @@ class AdmissionManager:
         configuration = {
             "run_id": run_id, "rounds": body.rounds,
             "injection_probe": body.injection_probe,
+            **({"drawing_probe": True} if body.drawing_probe else {}),
             "candidate": {"base_url": candidate["base_url"], "name": body.candidate.name or "未记录渠道名称", "model": body.candidate.model, "protocol": body.candidate.protocol},
             "reference": {**body.reference.model_dump(), "name": channel["name"] or "未记录渠道名称", "scope": channel["scope"],
                            "multiplier": channel["multiplier"], "status": channel["status"], "base_url": channel["base_url"]} if channel else {},
@@ -202,7 +208,8 @@ class AdmissionManager:
             **{side: {key: value for key, value in configuration[side].items() if key != "name"}
                for side in ("candidate", "reference")}}
         digest = hashlib.sha256(json.dumps(identity_configuration, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        budget = self.budget_seconds or min(86400, 300 * (len(engine.questions_for(body.injection_probe)) * body.rounds + 2))
+        questions = engine.configured_questions(configuration)
+        budget = self.budget_seconds or min(86400, 300 * (len(questions) * body.rounds + 2))
         task = self.store.queue.enqueue(storage.BATCH_TYPE if batch else storage.JOB_TYPE, {"run_id": run_id, "configuration_digest": digest},
                                         idempotency_key="admission:" + identity, budget_seconds=budget)
         try:
@@ -213,11 +220,11 @@ class AdmissionManager:
                 "status": "running", "rounds": body.rounds, "warmup_rounds": 1 if body.rounds >= 2 else 0,
                 "candidate": configuration["candidate"],
                 "reference": configuration["reference"],
-                "questions": [{key: q[key] for key in ("id", "title", "difficulty", "prompt")} for q in engine.questions_for(body.injection_probe)],
+                "questions": [{key: q[key] for key in ("id", "title", "difficulty", "prompt")} for q in questions],
                 "responses": [], "measurements": [],
             }
             steps = [f"{number}:{question['id']}:{side}" for number in range(1, body.rounds + 1)
-                     for question in engine.questions_for(body.injection_probe) for side in ("candidate", "reference")]
+                     for question in questions for side in ("candidate", "reference")]
             if batch:
                 report["batch_id"] = batch["id"]
                 report["single_side"] = single
@@ -238,6 +245,8 @@ class AdmissionManager:
                 return self.public(task["id"])
         if task["state"] == "queued":
             self._credentials[task["id"]] = candidate["api_key"]
+            if getattr(body, "offer_recheck", False):
+                self._offer_requested.add(task["id"])
         self._wake.set()
         return self.public(task["id"])
 
@@ -291,6 +300,7 @@ class AdmissionManager:
             report["status"] = "canceled"
             self.store.finish(task_id, report, "cancelled")
             self._credentials.pop(task_id, None)
+            self.release_offer(task_id)
         elif worker := self._active.get(task_id):
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -321,13 +331,35 @@ class AdmissionManager:
                 return
             await asyncio.sleep(.05)
 
+    def offer_after_completion(self, task_id):
+        if task_id in self._credentials:
+            self._offer_requested.add(task_id)
+
+    def offered_key(self, task_id):
+        return self._offers[task_id][0] if task_id in self._offers else None
+
+    def release_offer(self, task_id):
+        self._offer_requested.discard(task_id)
+        if offer := self._offers.pop(task_id, None):
+            offer[1].cancel()
+
+    def _finish_credentials(self, task_id):
+        key = self._credentials.pop(task_id, None)
+        if task_id not in self._offer_requested:
+            return
+        self.release_offer(task_id)
+        if key and not self._closing and self.store.queue.get(task_id)["state"] == "succeeded":
+            # Only the candidate, only in memory. Closing the page cannot turn this into a test.
+            timer = asyncio.get_running_loop().call_later(1800, self.release_offer, task_id)
+            self._offers[task_id] = (key, timer)
+
     def _dispatch(self, task_id, *, batch=False):
         if batch:
             self._batch_active.add(task_id)
         def finished(worker):
             self._batch_active.discard(task_id)
             self._active.pop(task_id, None)
-            self._credentials.pop(task_id, None)
+            self._finish_credentials(task_id)
             self._wake.set()
             if not worker.cancelled():
                 worker.result()
@@ -367,7 +399,7 @@ class AdmissionManager:
             reference = self._reference(configuration)
             run = engine.CompareRequest(candidate=engine.EndpointConfig(**candidate), reference=engine.EndpointConfig(**reference), rounds=configuration["rounds"])
             redactor = EventRedactor([key, reference["api_key"]])
-            questions = engine.questions_for(configuration.get("injection_probe", False))
+            questions = engine.configured_questions(configuration)
             total = len(questions) * run.rounds
             event = {"type": "run_started", "run_id": configuration["run_id"], "job_id": task_id,
                      "question_count": len(questions), "rounds": run.rounds, "warmup_rounds": report["warmup_rounds"],
@@ -405,7 +437,7 @@ class AdmissionManager:
             if (not report.get("single_side") and self.token_check is not None and engine.supports_token_check(run.candidate.protocol, run.reference.protocol)
                     and "token:complete" not in self.store.get(task_id)["step_results"]):
                 await self._run_token_check(task_id, run, client, report, redactor)
-            questions = engine.questions_for(job["configuration"].get("injection_probe", False))
+            questions = engine.configured_questions(job["configuration"])
             sides = (report["single_side"],) if report.get("single_side") else ("candidate", "reference")
             seed = report.get("batch_id", report["run_id"])
             for number in range(1, run.rounds + 1):

@@ -20,7 +20,7 @@ const names = {candidate:'候选端', reference:'参照端'};
 const statusNames = {completed:'正常返回',truncated:'输出截断',unrecognized:'流格式不兼容',empty:'空响应',error:'请求异常',missing:'缺少数据',upstream_error:'上游生成失败',protocol_error:'流协议异常',incomplete_stream:'流未完整结束',incomplete_response:'回答未完成',refused:'上游拒答'};
 const reportStatus = {completed:'已完成',canceled:'已停止，未完成快照',failed:'未完成快照',running:'进行中快照'};
 statusNames.unknown = '结果未知，未重发';
-let presets = [], sharedModels = new Map();
+let presets = [], sharedModels = new Map(), metadata = {questions:[]};
 let references = [], report = null, selectedJobId = null, queueGeneration = 0;
 let renderedReport = '';
 const jobStatus = {queued:'等待测试',running:'测试进行中',waiting_credentials:'等待补充临时 Key',succeeded:'已完成',completed:'已完成',failed:'未完成',cancelled:'已停止',canceled:'已停止'};
@@ -114,7 +114,7 @@ function syncModelPolicy() {
   }
   $('model-policy').hidden = !fixed;
   const policy = presets.find(item => item.required_protocol);
-  $('model-policy').textContent = policy ? `${policy.label} 固定使用 Responses，推理强度 ${policy.reasoning_effort}，每题最多 ${policy.max_output_tokens} 个输出 Token（含推理）。双端使用相同设置。` : '';
+  $('model-policy').textContent = policy ? `${policy.label} 固定使用 Responses，推理强度 ${policy.reasoning_effort}，常规题每题最多 ${policy.max_output_tokens} 个输出 Token（含推理）。双端使用相同设置。` : '';
   schedulePrecheck();
 }
 
@@ -278,7 +278,7 @@ function renderTechnicalEvidence() {
   const pairs = report.pairs || [];
   $('results').replaceChildren(...pairs.map(pair => {
     const card = Workbench.node('details','','panel evidence-card');
-    card.open = (pair.round_role === 'evaluated' && !['normal','candidate_ok','reference_ok'].includes(pair.attribution)) || reportSides(report).some(side => hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {}));
+    card.open = (pair.round_role === 'evaluated' && questionFor(pair.question_id).difficulty === 'drawing') || (pair.round_role === 'evaluated' && !['normal','candidate_ok','reference_ok'].includes(pair.attribution)) || reportSides(report).some(side => hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {}));
     const role = pair.round_role === 'warmup' ? '预热，不计入结论' : '有效评测';
     card.append(Workbench.node('summary',`第 ${pair.round} 轮 · ${pair.title} · ${role} · ${pair.attribution_label}`));
     const body = Workbench.node('div','','evidence-body'), question = questionFor(pair.question_id);
@@ -299,6 +299,11 @@ function renderTechnicalEvidence() {
       block.append(Workbench.node('h3',`${names[side]} · ${endpointText(report[side])}`),Workbench.node('p',responseStatus(measurement),'hint endpoint-status'));
       if (measurement.upstream_error_message) block.append(Workbench.node('p',`上游错误信息：${measurement.upstream_error_message}`,'upstream-error-message'));
       if (measurement.upstream_error_truncated) block.append(Workbench.node('p','上游错误字段超过保存预算，已截断。','notice upstream-error-truncated'));
+      if (question.difficulty === 'drawing' && response.content) {
+        const artwork = Workbench.node('div','','admission-artwork');
+        block.append(artwork);
+        DrawingPreview.mount(artwork, response.content, key + ':' + response.content);
+      }
       block.append(rawResponseBlock(response,measurement),answerBox,reasoningBox,metrics);
       if (measurement.error) {
         const diagnostic = Workbench.node('details','','evidence-block local-diagnostic');
@@ -319,6 +324,7 @@ function renderReport() {
 
 async function viewHistoryReport(id) {
   selectedJobId=null;
+  RecheckOffer.select(null);
   const generation=++queueGeneration;
   try {
     const saved=await Workbench.api('./api/reports/'+id);
@@ -439,6 +445,7 @@ async function loadSelectedJob(jobs=[]) {
   const job=await Workbench.api(`./api/jobs/${encodeURIComponent(id)}`);
   if(generation!==queueGeneration || id!==selectedJobId)return;
   const state=job.state || job.status;
+  RecheckOffer.select(job);
   $('run-status').textContent=`任务 #${id} · ${endpointText(job.candidate)} → ${endpointText(job.reference)}\n${jobDescription(job,jobs)}`;
   $('stop').textContent=`${state==='running' ? '停止运行' : '取消排队'} #${id} · ${job[job.single_side || 'candidate']?.name || '未记录渠道名称'}`;
   $('stop').dataset.jobId=String(id);
@@ -454,6 +461,7 @@ async function loadSelectedJob(jobs=[]) {
 async function loadQueue() {
   const data=await Workbench.api('./api/jobs'), jobs=data.jobs || [];
   renderQueue(jobs);
+  RecheckOffer.check(jobs);
   if(selectedJobId===null && !report){
     const job=jobs.find(item=>['running','waiting_credentials','queued'].includes(item.state || item.status)) || jobs[0];
     if(job)selectedJobId=job.id;
@@ -469,12 +477,13 @@ async function pollQueue() {
 
 $('compare-form').addEventListener('submit',async event=>{
   event.preventDefault(); syncModelPolicy();
-  const payload={candidate:{name:$('candidate-name').value.trim(),base_url:$('candidate-url').value.trim(),api_key:$('candidate-key').value.trim(),model:$('candidate-model').value.trim(),protocol:$('candidate-protocol').value},reference:{channel_id:Number($('reference-id').value),model:$('reference-model').value.trim(),protocol:$('reference-protocol').value},rounds:Number($('rounds').value),injection_probe:$('injection-probe')?.checked===true};
+  const payload={candidate:{name:$('candidate-name').value.trim(),base_url:$('candidate-url').value.trim(),api_key:$('candidate-key').value.trim(),model:$('candidate-model').value.trim(),protocol:$('candidate-protocol').value},reference:{channel_id:Number($('reference-id').value),model:$('reference-model').value.trim(),protocol:$('reference-protocol').value},rounds:Number($('rounds').value),injection_probe:$('injection-probe')?.checked===true,drawing_probe:$('drawing-probe').checked,offer_recheck:$('offer-recheck').checked};
   if(payload.candidate.model!==payload.reference.model){$('error').textContent='成对测试要求候选端与参照端使用相同的请求模型名。';return;}
   $('candidate-key').value=''; $('start').disabled=true; $('error').textContent='';
   $('run-status').textContent='正在创建准入任务。';
   try {
     const job=await Workbench.api('./api/jobs',{method:'POST',headers:{'Idempotency-Key':Workbench.requestId()},body:JSON.stringify(payload)});
+    if(payload.offer_recheck) RecheckOffer.remember(job.id);
     selectedJobId=job.id;queueGeneration++;await loadQueue();
   } catch(error) { $('error').textContent=error.message; } finally { payload.candidate.api_key=''; $('start').disabled=false; }
 });
@@ -491,7 +500,22 @@ $('export-html').addEventListener('click',async()=>{ if(!report)return; const sn
 $('export-technical-html').addEventListener('click',()=>report&&Workbench.download(reportHtml(report,true),exportFilename(report,'technical','html'),'text/html'));
 
 (async()=>{
-  ({presets} = await Workbench.api('./api/meta'));
+  metadata = await Workbench.api('./api/meta');
+  presets = metadata.presets;
+  const drawingQuestions = metadata.drawing_questions || [];
+  for (const q of drawingQuestions) {
+    $('drawing-questions').append(Workbench.node('h3',q.title),Workbench.node('pre',q.prompt));
+  }
+  function showDrawingBudget() {
+    const checked = $('drawing-probe').checked;
+    $('start').textContent = checked ? '创建八题准入任务' : '创建六题准入任务';
+    const extra = Number($('rounds').value) * drawingQuestions.length * 2;
+    $('drawing-budget').textContent = (checked ? '每轮八题，双端合计增加 ' + extra + ' 次请求。' : '选中后每轮每端增加两题。')
+      + '绘图题每题最长 300 秒，最多 8192 个输出 Token，可能明显增加费用。生成成功不代表画质合格，请人工核验骑乘关系。';
+  }
+  $('drawing-probe').addEventListener('change',showDrawingBudget);
+  $('rounds').addEventListener('change',showDrawingBudget);
+  showDrawingBudget();
   $('builtin-model-options').replaceChildren(...presets.map(preset =>
     new Option(`${preset.provider} · ${preset.label}`, preset.id)));
   syncModelPolicy();

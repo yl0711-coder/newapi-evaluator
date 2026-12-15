@@ -9,13 +9,16 @@
 <h1>新建测试密钥</h1>
 <p id="source">请从已登录的上游密钥列表打开扩展。</p>
 <div id="setup">
-<p>创建时不访问 Eval。请回到第一页顶部，按创建时间倒序，清除筛选并关闭编辑窗口。</p>
+<p>仅新建时不访问 Eval。请回到第一页顶部，按创建时间倒序，清除筛选并关闭编辑窗口。</p>
 <button id="scan" disabled>读取可用分组</button>
 </div>
 <section id="choices" hidden>
 <h2>选择分组 <small id="count"></small></h2>
 <div id="groups"></div>
 <p>沿用上游新建表单的默认额度和有效期，可能不限额、永不过期。提交前请核对分组及倍率。</p>
+<label class="check"><input id="track" type="checkbox">创建后登记全部新建分组，未选测试的标为未测</label>
+<p>登记需要登录 Eval，将发送站点来源、渠道别名、分组、提供方和倍率，不提交 Key。已配置的独立飞书表会同步进度和审核摘要。</p>
+<label id="alias-label" hidden>台账渠道别名<input id="alias" maxlength="64" placeholder="不填时自动生成匿名编号" autocomplete="off"></label>
 <label class="check"><input id="agree" type="checkbox">同意按上游默认值在当前站点创建测试 Key</label>
 <button id="create" disabled>在上游新建</button>
 </section>
@@ -23,6 +26,11 @@
 <ol id="results"></ol>
 <section id="review" hidden>
 <p>请保留当前窗口，关闭会清空待同步列表。测试和上线分别勾选。</p>
+<div id="tracking" hidden><p id="tracking-notice" role="status"></p>
+<button id="retry-track" type="button" class="secondary" hidden>重新登记本次分组</button>
+<button id="skip-track" type="button" class="secondary" hidden>本次继续但不关联台账</button>
+<button id="retry-link" type="button" class="secondary" hidden>仅重试回填编号</button>
+<a href="https://eval.nexusapi.link/fullblood/#records" target="_blank" rel="noopener noreferrer">查看 Eval 台账 ↗</a></div>
 <label>模型接口地址<input id="base" type="url" autocomplete="off"></label>
 <section id="admission">
 <h2>准入测试 <small>不登记渠道</small></h2>
@@ -38,6 +46,9 @@
 <label class="check"><input type="checkbox" id="all">全部选中分组同时启动</label>
 <label>参照端<select id="reference"><option value="">占位符（不发送请求）</option></select></label>
 <button id="catalog" class="secondary">加载 Eval 常用模型和可选参照</button>
+<label class="check"><input type="checkbox" id="drawing">绘图专项 · 每轮增加两题，每题最多 8192 输出 Token</label>
+<label class="check"><input type="checkbox" id="followup">结束后询问是否加入半小时绘图复测</label>
+<p>复测需另行确认。待选择时，候选 Key 在 Eval 服务端内存最多保留 30 分钟。扩展中的原件仍只在当前窗口。</p>
 <p id="estimate"></p>
 <label class="check"><input id="live" type="checkbox">同意将所选新 Key 提交给 Eval 发起真实测试，可能产生费用</label>
 <button id="test" disabled>发起准入测试</button>
@@ -57,5 +68,14 @@
 </section>
 <footer>不会修改或删除已有密钥。请保留此窗口，可最小化后测试。执行期间请勿切换账号。</footer>
 </main>
-<script src="sites.js"></script><script src="panel.js"></script><script src="admission.js"></script>
+<dialog id="follow-dialog" aria-labelledby="follow-title">
+<h2 id="follow-title">选择半小时后复测的分组</h2>
+<p>确认后 30 分钟仅复测候选端一次。已收录型号先做 ModelTrace v6，3 份样本各限 2048 个输出 Token，断线或超时每份最多重试 2 次。严格判定偏离则停止绘图，无法判定则继续。</p>
+<p>鹈鹕和随机骑乘各限 300 秒、8192 个输出 Token。每次请求均可能计费。关闭窗口不取消预约，但会失去待手动同步的 Key。</p>
+<div id="follow-list"></div><p id="follow-count"></p>
+<p id="follow-status" role="status"></p>
+<button id="follow-skip" class="secondary">本次不复测</button>
+<button id="follow-confirm" disabled>确认费用并预约</button>
+</dialog>
+<script src="sites.js"></script><script src="panel.js"></script><script src="admission.js"></script><script src="tracking.js"></script>
 </html>

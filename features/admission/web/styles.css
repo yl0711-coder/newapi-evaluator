@@ -47,3 +47,14 @@
 #admission-queue:focus-visible { outline:3px solid #659e92; outline-offset:3px; }
 @media(max-width:900px) { .summary-cards { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:800px) { .summary-cards,.identity-summary { grid-template-columns:1fr; } .report-overview .dialog-heading,.admission-queue-panel .report-history-controls { align-items:flex-start; flex-direction:column; } .evidence-card .two { grid-template-columns:1fr; } .endpoint-evidence .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+
+.drawing-option { margin:16px 0; padding:16px; background:var(--soft); border-radius:9px; }
+.drawing-option label { display:flex; gap:9px; align-items:center; font-weight:700; margin:0; }
+.drawing-option input, #injection-probe { width:auto; margin:0; }
+.drawing-option summary { cursor:pointer; font-size:14px; color:var(--accent); }
+.drawing-option pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.admission-artwork { margin:14px 0; }
+#recheck-offer { max-width:min(560px,94vw); overflow-wrap:anywhere; }
+#recheck-offer .actions { margin-top:16px; flex-wrap:wrap; }
+#recheck-offer [hidden], #offer-option[hidden], #ask-recheck[hidden] { display:none; }
+#recheck-link { margin-inline-start:10px; font-size:14px; }

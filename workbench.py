@@ -24,6 +24,7 @@ from features.token_usage.internal_api import internal_router as token_usage_int
 from features.token_usage import service as token_usage_service
 from features.daily_checks.api import router as daily_checks_router, STATIC_DIR as DAILY_STATIC
 from features.channel_monitor.api import router as channel_monitor_router
+from features.fullblood.api import router as fullblood_router
 
 FEATURES = {
     "admission": ("准入测试", "features.admission.api"),
@@ -55,6 +56,10 @@ def create_app(mode: str | None = None):
             if "stability" in children:
                 from features.stability.app.config import DATA_DIR
                 stack.enter_context(scheduler_lock(DATA_DIR))
+                # This ledger follows the registry even when the stability directory is overridden.
+                fullblood_dir = get_registry().directory / "fullblood"
+                if fullblood_dir.resolve() != DATA_DIR.resolve():
+                    stack.enter_context(scheduler_lock(fullblood_dir))
                 # The Monitor executor shares the single-scheduler lock, so only one process runs it.
                 if await monitor_internal.start_executor():
                     stack.push_async_callback(monitor_internal.stop_executor)
@@ -70,6 +75,7 @@ def create_app(mode: str | None = None):
             yield
 
     app = FastAPI(title="模型测试工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.mode = mode
     install_access(app)
     if mode == "all":
         from features.ai_api import PREFIX, create_api
@@ -85,6 +91,8 @@ def create_app(mode: str | None = None):
     if include_integrity:
         app.include_router(integrity_router)
         app.mount("/integrity", StaticFiles(directory=INTEGRITY_STATIC, html=True))
+        app.include_router(fullblood_router)
+        app.mount("/fullblood", StaticFiles(directory=WEB_DIR.parent / "features/fullblood/web", html=True))
         app.include_router(daily_checks_router)
         app.mount("/daily-checks", StaticFiles(directory=DAILY_STATIC, html=True))
         app.include_router(channel_monitor_router)
@@ -97,6 +105,7 @@ def create_app(mode: str | None = None):
         if "admission" in children:
             features.insert(0, {"id": "protocol-admission", "name": "模型与协议检测", "url": "/admission/protocol/"})
         if include_integrity:
+            features.append({"id": "fullblood", "name": "满血检测", "url": "/fullblood/"})
             features.append({"id": "integrity", "name": "模型完整性复核", "url": "/integrity/"})
             features.append({"id": "daily-checks", "name": "已上线渠道每日检测", "url": "/daily-checks/"})
             features.append({"id": "channel-monitor", "name": "渠道自动启停", "url": "/channel-monitor/"})
@@ -116,6 +125,8 @@ def create_app(mode: str | None = None):
             state["scheduler"] = scheduler.status()
             state["scheduled_integrity_executor"] = integrity.executor_status()
             state["monitor_executor"] = monitor_internal.executor_status()
+            from features.fullblood.service import get_service as fullblood_service
+            state["fullblood_executor"] = fullblood_service().status()
             from features.daily_checks.service import get_service as daily_service
             state["daily_checks_executor"] = daily_service().status()
             from features.channel_monitor.service import get_service as channel_monitor_service

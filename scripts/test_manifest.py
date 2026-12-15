@@ -47,6 +47,9 @@ def _validate(suites: Sequence[SuiteSpec]) -> list[SuiteSpec]:
 def admission(python: str, output: Path, *, sha: str | None = None) -> list[SuiteSpec]:
     """Return the registered admission/workbench verification suites."""
     suites = [
+        SuiteSpec("drawing-inspect", _python(python, "scripts/inspect_admission.py", "--protocol", "responses", "--drawing-probe"), 60, "inspect"),
+        SuiteSpec("fullblood-inspect", _python(python, "scripts/inspect_fullblood.py"), 60, "inspect"),
+        SuiteSpec("fullblood-browser", ("node", "scripts/fullblood_ui.cjs"), 240, "browser"),
         SuiteSpec("edge-key-browser", ("node", "scripts/edge_key_ui.cjs"), 120, "browser"),
         SuiteSpec("volcengine-admission-inspect", _python(python, "scripts/inspect_volcengine_admission.py"), 60, "inspect"),
         SuiteSpec("volcengine-admission-browser", ("node", "scripts/volcengine_admission_ui.cjs"), 300, "browser"),
@@ -61,6 +64,7 @@ def admission(python: str, output: Path, *, sha: str | None = None) -> list[Suit
         SuiteSpec("admission-inspect", _python(python, "scripts/inspect_admission.py", "--protocol", "openai"), 60, "inspect"),
         SuiteSpec("workbench-python", _python(python, "scripts/test_all.py", "--output", _output_arg(output, "workbench-python")), 900, "python", (
             "tests.test_token_usage", "tests.test_token_usage_service", "tests.test_token_usage_remediation",
+            "tests.test_fullblood", "tests.test_fullblood_followup", "tests.test_fullblood_trace",
             "tests.test_ai_api", "tests.test_admission_queue", "tests.test_admission_reporting", "tests.test_admission_raw_response",
             "tests.test_cache_acceptance", "tests.test_admission_responses", "tests.test_admission_regressions", "tests.test_stability_responses",
             "tests.test_request_fidelity",

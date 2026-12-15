@@ -52,6 +52,7 @@ class Admission(Live):
     protocol: admission.engine.AdmissionProtocol
     reference_protocol: admission.engine.AdmissionProtocol | None = None
     rounds: int = Field(default=2, ge=1, le=admission.MAX_ADMISSION_ROUNDS)
+    drawing_probe: bool = Field(default=False, strict=True, exclude_if=lambda value: not value, description="每轮追加鹈鹕和随机骑乘绘图，单端各多两次请求")
     idempotency_key: str = Field(min_length=1, max_length=128, description="同一提交重试时保持不变")
 
 
@@ -64,31 +65,41 @@ class Batch(Live):
     model: Model
     protocol: admission.engine.AdmissionProtocol = "responses"
     rounds: int = Field(default=2, ge=1, le=admission.MAX_ADMISSION_ROUNDS)
+    drawing_probe: bool = Field(default=False, strict=True, exclude_if=lambda value: not value, description="每轮追加鹈鹕和随机骑乘绘图，单端各多两次请求")
     concurrency: Literal["all"] | Id = Field(default=4, description="同时运行的目标渠道数，all 表示全部")
     idempotency_key: str = Field(min_length=1, max_length=128, description="每批唯一，重试不变")
 
 
+StockId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
 class TemporaryCandidate(Input):
+    stock_id: StockId | None = None
     name: str = Field(min_length=1, max_length=160)
     api_key: SecretStr = Field(min_length=1, max_length=4096)
 
 
 class TemporaryBatch(Live):
+    collection: StockId | None = None
+    offer_recheck: bool = Field(False, strict=True)
     base_url: str = Field(min_length=1, max_length=1000)
     candidates: list[TemporaryCandidate] = Field(min_length=1, max_length=100)
     model: Model
     protocol: admission.engine.AdmissionProtocol = "responses"
     rounds: int = Field(default=2, ge=1, le=admission.MAX_ADMISSION_ROUNDS)
+    drawing_probe: bool = Field(default=False, strict=True, exclude_if=lambda value: not value, description="每轮追加鹈鹕和随机骑乘绘图，单端各多两次请求")
     concurrency: Literal["all"] | Id = 4
     reference_channel_id: Id | None = Field(default=None, description="留空时参照占位，不发送")
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
 class TemporaryCompare(Input):
+    offer_recheck: bool = False
     candidate: admission.CandidateInput
     reference: admission.AdmissionSelection | None
     rounds: int
     injection_probe: Literal[False] = False
+    drawing_probe: bool = False
 
 
 class BatchItem(BaseModel):
@@ -123,6 +134,7 @@ async def submit_batch(body):
     manager = await admission._manager()
     registry, store = manager.registry, manager.store
     batch_id = hashlib.sha256(("batch:" + body.idempotency_key).encode()).hexdigest()[:32]
+    # Keep the exact v2.1.1 digest for retries of existing six-question batches.
     digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
     if body.target_side == "reference" and (body.reference_channel_id or body.reference_protocol):
         raise HTTPException(422, "仅测参照时通过 channel_ids 和 protocol 指定目标，不填写固定参照")
@@ -155,7 +167,7 @@ async def submit_batch(body):
             channel = registry.resolve(key, require_online=body.channel_ids == "online")
             candidate = admission.CandidateInput(**select(channel, "base_url", "api_key", "name"),
                                                  model=body.model, protocol=body.protocol)
-            selection = admission.CompareInput(candidate=candidate, rounds=body.rounds,
+            selection = admission.CompareInput(candidate=candidate, rounds=body.rounds, drawing_probe=body.drawing_probe,
                 reference=admission.AdmissionSelection(channel_id=body.reference_channel_id or key, model=body.model,
                                                        protocol=body.reference_protocol or body.protocol))
             await manager.enqueue(selection, idempotency_key=f"batch:{batch_id}:{key}",
@@ -185,7 +197,16 @@ async def submit_temporary(body: TemporaryBatch) -> BatchResult:
     if len(set(fingerprints)) != count or len({c.name for c in candidates}) != count:
         raise RegistryError("临时候选重复")
     # SecretStr serializes as a mask. Bind the actual connections without storing plaintext.
-    digest = hashlib.sha256(json.dumps([body.model_dump(mode="json"), fingerprints],
+    payload = body.model_dump(mode="json")
+    for field in ("drawing_probe", "offer_recheck", "collection"):
+        if not payload.get(field):
+            payload.pop(field, None)
+    for item in payload["candidates"]:
+        if not item["stock_id"]:
+            item.pop("stock_id")
+    if any(bool(c.stock_id) != bool(body.collection) for c in body.candidates):
+        raise RegistryError("请核对台账分组与批次")
+    digest = hashlib.sha256(json.dumps([payload, fingerprints],
                                         sort_keys=True).encode()).hexdigest()
     batch_id = hashlib.sha256(("temporary:" + body.idempotency_key).encode()).hexdigest()[:32]
     try:
@@ -200,20 +221,36 @@ async def submit_temporary(body: TemporaryBatch) -> BatchResult:
         reference = admission.AdmissionSelection(channel_id=body.reference_channel_id,
                                                   model=body.model, protocol=body.protocol)
     # Negative ordinals are batch-local, never registry IDs.
-    ids = store.reserve_batch(batch_id, digest, list(range(-1, -count-1, -1)), limit)
+    def reserve(*, require_existing=False):
+        if require_existing and not reserved:
+            raise Conflict("原准入批次不可用")
+        return store.reserve_batch(batch_id, digest, list(range(-1, -count-1, -1)), limit)
+
+    ledger = None
+    if body.collection:
+        from features.fullblood.service import get_service
+        ledger = get_service().ledger
+        ids = ledger.prepare(body, batch_id, fingerprints, reserve)
+    else:
+        ids = reserve()
     previous = {item["channel_id"]: item for item in store.batch(batch_id)["items"]}
     for key, candidate in zip(ids, candidates, strict=True):
         if key in previous:
             if previous[key]["state"] == "waiting_credentials":
                 manager.supply(previous[key]["task_id"], candidate.api_key.get_secret_value())
+                if body.offer_recheck:
+                    manager.offer_after_completion(previous[key]["task_id"])
             continue
         try:
-            await manager.enqueue(TemporaryCompare(candidate=candidate, reference=reference, rounds=body.rounds),
+            await manager.enqueue(TemporaryCompare(candidate=candidate, reference=reference, rounds=body.rounds,
+                drawing_probe=body.drawing_probe, offer_recheck=body.offer_recheck),
                 idempotency_key=f"temporary:{batch_id}:{key}",
                 batch={"id": batch_id, "temporary": True, "channel_id": key,
                        "single_side": None if reference else "candidate"})
         except (KeyError, RegistryError, ValueError):
             store.reject_batch_channel(batch_id, key)
+    if ledger:
+        ledger.refresh(store, batch_id)
     return batch_result(store, batch_id)
 
 
@@ -323,7 +360,7 @@ def create_api():
 
     @api.post("/admission/batches", operation_id="startAdmissionBatch", status_code=202)
     async def start_batch(body: Batch) -> BatchResult:
-        """新模型批量准入。每轮六题，默认只测候选。target_side=reference 时只测参照。指定参照后每个候选独立双端测试，可能触发 Token 专项。批量不写飞书。"""
+        """新模型批量准入。每轮默认六题，勾选绘图专项后八题，默认只测候选。target_side=reference 时只测参照。指定参照后每个候选独立双端测试，可能触发 Token 专项。批量不写飞书。"""
         return await submit_batch(body)
 
     @api.get("/admission/batches/{batch_id}", operation_id="getAdmissionBatch")
@@ -350,7 +387,7 @@ def create_api():
                                                model=body.model, protocol=body.protocol),
             reference=admission.AdmissionSelection(channel_id=body.reference_channel_id, model=body.model,
                                                    protocol=body.reference_protocol or body.protocol),
-            rounds=body.rounds)
+            rounds=body.rounds, drawing_probe=body.drawing_probe)
         manager = await admission._manager()
         return admission_run(await manager.enqueue(selection, idempotency_key="ai:" + body.idempotency_key))
 

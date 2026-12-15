@@ -1,0 +1,13 @@
+.drawing-preview { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px; margin:0; min-width:0; }
+.drawing-preview img { grid-column:1/-1; display:block; width:100%; min-width:0; max-height:460px; object-fit:contain; aspect-ratio:3/2; background:#fff; border:1px solid var(--line); border-radius:9px; }
+.drawing-preview figcaption { font-size:12px; color:var(--muted); line-height:1.5; }
+.drawing-preview[data-motion=animated] figcaption { color:var(--accent); }
+.drawing-preview button { padding:3px 10px; font-size:12px; }
+.drawing-preview [hidden] { display:none; }
+.drawing-preview { grid-template-columns:minmax(0,1fr) auto auto; }
+.drawing-zoom { width:min(96vw,1280px); max-width:96vw; max-height:95dvh; padding:16px; }
+.drawing-zoom .drawing-preview img { height:calc(90dvh - 112px); max-height:none; }
+.drawing-zoom .dialog-heading { display:flex; gap:12px; justify-content:space-between; align-items:center; margin-bottom:10px; }
+.drawing-preview button { min-width:max-content; }
+.art .drawing-preview { grid-template-columns:minmax(0,1fr) auto; }
+.art .drawing-preview .enlarge { display:none; }

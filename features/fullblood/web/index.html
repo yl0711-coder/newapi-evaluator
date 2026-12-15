@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>满血检测 | 模型测试工作台</title>
+  <link rel="stylesheet" href="/assets/common.css">
+  <link rel="stylesheet" href="/assets/drawing.css">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="/assets/common.js"></script>
+  <script defer src="/assets/drawing.js"></script>
+  <script defer src="./app.js"></script>
+  <script defer src="./reviews.js"></script>
+</head>
+<body>
+<main class="page">
+  <header class="heading">
+    <div><p class="eyebrow">MODEL CHECK / 30 MIN</p><h1>满血检测</h1>
+      <p class="muted">每半小时依次测试鹈鹕、随机骑乘和糖果题。点击色块可查看当时的画作与回答。</p></div>
+    <div class="schedule">
+      <button id="configure">配置自动巡查</button>
+      <span class="hint" id="scheduler" role="status">正在读取调度状态</span>
+    </div>
+  </header>
+  <div class="modes" role="group" aria-label="检测视图">
+    <button class="secondary" data-view="patrol" aria-pressed="true">定时巡查</button>
+    <button class="secondary" data-view="checks" aria-pressed="false">准入复测</button>
+    <button class="secondary" data-view="records" aria-pressed="false">测试台账</button>
+  </div>
+  <div id="patrol">
+  <p id="error" class="error" role="alert" hidden></p>
+  <section class="summary panel" id="summary" aria-label="所选时段汇总"></section>
+  <section class="filters" aria-label="历史筛选">
+    <label class="search"><span class="sr">搜索</span><input type="search" id="search" placeholder="搜索渠道名称、编号或模型"></label>
+    <label><span class="sr">检测状态</span><select id="filter">
+      <option value="all">全部状态</option><option value="issue">有异常或待核</option>
+      <option value="wrong">糖果答错</option><option value="paused">已暂停</option>
+    </select></label>
+    <button class="secondary" id="rolling" aria-pressed="true">最近 24 小时</button>
+    <label><span class="sr">按北京时间日期查询</span><input id="date" type="date" aria-label="按北京时间日期查询"></label>
+    <div class="segmented" role="group" aria-label="缩略图选择">
+      <button class="secondary" data-art="drawing-pelican" aria-pressed="true">鹈鹕</button>
+      <button class="secondary" data-art="drawing-random" aria-pressed="false">随机</button>
+    </div>
+  </section>
+  <div class="legend">
+    <span><i class="generated"></i>识别到 SVG / 答对</span><span><i class="wrong"></i>答错</span>
+    <span><i class="generation_failed"></i>生成失败</span><span><i class="review"></i>待核</span>
+    <span><i class="timeout"></i>超时</span><span><i class="network_error"></i>网络错误</span>
+    <span><i class="error"></i>请求异常</span><span><i class="running"></i>进行中</span>
+    <span><i class="skipped"></i>未测</span><span><i class="paused"></i>暂停</span>
+    <span><i class="unknown"></i>结果未确认</span><span><i class="empty-slot"></i>无记录</span>
+    <span id="as-of"></span>
+  </div>
+  <div id="channels" aria-label="按渠道分组的检测记录"></div>
+  <footer class="hint">北京时间 · 历史滚动保留 7 天。绘图仅检查 SVG 结构，画面、骑乘方向和推理过程请人工复核。糖果题只核对末行答案。一次异常无法证明模型降级。</footer>
+  </div>
+  <section id="checks" class="panel" hidden>
+    <div class="dialog-heading"><h2>一次性绘图复测</h2><button id="refresh-checks" class="secondary">刷新</button></div>
+    <p class="hint">预约后 30 分钟仅测候选端一次。已收录型号先采 3 份指纹，严格判定偏离则停图。含断线重试最多 11 次请求，未收录型号只画两题。审核后仍需手动同步。报告保留 7 天。</p>
+    <p id="notice-mode" class="hint"></p>
+    <div id="check-list"></div>
+    <button id="more-checks" class="secondary" hidden>更早的复测</button>
+  </section>
+  <section id="records" class="panel" hidden>
+    <div class="dialog-heading"><h2>新建分组与准入进度</h2><button id="refresh-records" class="secondary">刷新</button></div>
+    <p id="ledger-status" class="hint"></p>
+    <div class="filters">
+      <div class="segmented" role="group" aria-label="台账视图">
+        <button class="secondary" data-kind="summary" aria-pressed="true">渠道进度</button>
+        <button class="secondary" data-kind="detail" aria-pressed="false">逐次明细</button>
+      </div>
+      <label class="search"><span class="sr">搜索台账</span><input type="search" id="ledger-search" placeholder="搜索渠道、分组或模型"></label>
+      <select id="ledger-filter" aria-label="按进度筛选"><option value="">全部进度</option><option value="untested">未测</option>
+        <option value="tested">已发起</option><option value="pending">待审核</option>
+        <option value="approved">审核通过待同步</option><option value="synced">已同步</option></select>
+    </div>
+    <div id="ledger-table" class="table-wrap" tabindex="0"></div>
+    <button id="more-records" class="secondary" hidden>更早的登记</button>
+    <p class="hint">扩展登记的新分组会显示在这里。成功返回数仅统计正式轮。审核和同步各自记录，同步成功才回填渠道编号。</p>
+  </section>
+  <p id="review-error" role="alert" class="error" hidden></p>
+</main>
+<dialog id="review-dialog" aria-labelledby="review-title">
+  <div class="dialog-heading"><h2 id="review-title">复测记录</h2><button class="secondary" data-close>关闭</button></div>
+  <div id="review-body"></div><p id="review-failure" role="alert" class="error"></p>
+</dialog>
+<dialog id="settings" aria-labelledby="plan-title">
+  <div class="dialog-heading"><h2 id="plan-title">配置自动巡查</h2><button class="secondary" data-close>关闭</button></div>
+  <p class="hint">选中的渠道将依次测试每个模型。按共用目录与渠道映射选择协议，Responses 使用 low。每题最多 8192 个输出 Token。请先核对其他巡查计划，避免重复计费。</p>
+  <div id="options">
+    <div class="option-heading"><strong>公共渠道</strong><a href="/channels/" target="_blank" rel="noopener">管理渠道 ↗</a></div>
+    <input id="pick-search" type="search" aria-label="搜索可用渠道" placeholder="按名称或编号筛选">
+    <div id="pick-channels" class="choices"></div>
+    <div class="option-heading"><strong>请求模型</strong><a href="/channels/#shared-models" target="_blank" rel="noopener">管理共用模型 ↗</a></div>
+    <div id="pick-models" class="choices"></div>
+    <div class="actions"><button id="preview" type="button" class="secondary">预览计划</button><button id="reload" type="button" class="secondary">刷新选项</button></div>
+  </div>
+  <div id="confirmation" hidden>
+    <div id="plan-review"></div>
+    <label class="check"><input type="checkbox" id="confirm">我已核对计划，同意定时发送请求及可能产生的费用</label>
+    <button id="enable" disabled>确认启用</button>
+  </div>
+  <p id="setup-error" class="error" role="alert"></p>
+</dialog>
+<dialog id="detail" aria-labelledby="detail-title">
+  <div class="dialog-heading"><h2 id="detail-title">检测记录</h2><button class="secondary" data-close>关闭</button></div>
+  <div id="detail-body"></div>
+</dialog>
+</body></html>

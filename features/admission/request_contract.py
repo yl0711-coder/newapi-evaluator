@@ -14,13 +14,14 @@ def snapshot(configuration, *, token_enabled):
         model=configuration[side]["model"], protocol=configuration[side]["protocol"],
         api_key="contract-placeholder") for side in sides}
     requests = []
-    questions = engine.questions_for(configuration.get("injection_probe", False))
+    questions = engine.configured_questions(configuration)
     for number in range(1, configuration["rounds"] + 1):
         for question in questions:
             selected = engine.select_question_variant(question, f"{seed}:{number}")
             for side, endpoint in endpoints.items():
                 requests.append({"round": number, "question_id": question["id"], "side": side,
                     "variant_id": selected.get("variant_id", "original"),
+                    **({"total_timeout_seconds": engine.DRAWING_TIMEOUT} if selected.get("difficulty") == "drawing" else {}),
                     "url": engine.endpoint_url(endpoint), "headers": engine.build_headers(endpoint),
                     "body": engine.build_payload(endpoint, selected)})
     token_requests = []

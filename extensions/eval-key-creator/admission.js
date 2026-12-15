@@ -26,8 +26,8 @@ function updateTest() {
   $('live').checked=false;
   $('concurrency').disabled=$('all').checked;
   const n=chosen().length, rounds=$('rounds').valueAsNumber, paired=!!$('reference').value;
-  $('estimate').textContent=n+' 个分组 · '+(paired?'双端':'仅候选')+' · 计划 '+(n*6*(rounds||0)*(paired?2:1))+
-    ' 次请求'+(paired?'，可能另有 Token 专项':'')+(rounds>1?'，首轮预热':'')+'。';
+  $('estimate').textContent=n+' 个分组 · '+(paired?'双端':'仅候选')+' · 计划 '+(n*($('drawing').checked?8:6)*(rounds||0)*(paired?2:1))+
+    ' 次请求'+($('drawing').checked?'，含绘图 '+n*2*(rounds||0)*(paired?2:1)+' 次，可能增加费用':'')+(paired?'，可能另有 Token 专项':'')+(rounds>1?'，首轮预热':'')+'。';
   $('test').disabled=true;
 }
 $('testForm').oninput=e=>{ if(e.target!==$('live')) updateTest(); };
@@ -57,7 +57,7 @@ async function admissionRequest(op,id,data) {
     if(op==='check') return {supported:body.paths?.['/admission/temporary']?.post?.operationId==='startTemporaryAdmission'};
     if(op==='catalog') return {channels:body.channels.map(c=>[c.id,c.name]),models:body.models.map(m=>m.model)};
     return {batch_id:body.batch_id,done:body.done,items:body.items.map(x=>({
-      index:-x.channel_id-1,state:x.state,report:x.report_id,removed:x.report_removed===true,
+      index:-x.channel_id-1,task:x.task_id,state:x.state,report:x.report_id,removed:x.report_removed===true,
       ok:x.metrics?.ok,planned:x.metrics?.planned,
       reference:x.metrics?.reference?.ok
     }))};
@@ -144,7 +144,13 @@ async function runBatch(batch,op) {
       return row;
     }));
     testNotice(batch.body.model+' · '+(result.done?'已结束':'执行中')+' · 批次 '+batch.id);
-    if(result.done) return finishBatch();
+    if(result.done) {
+      if (batch.body.offer_recheck && !batch.cancelling) {
+        const successful=result.items.filter(x=>x.state==='succeeded' && !x.removed && Number.isSafeInteger(x.task));
+        if(successful.length) return offerGroups(successful,batch.items);
+      }
+      return finishBatch();
+    }
     $('cancel').hidden=false;
     $('cancel').disabled=false;
     batch.needsCredentials=result.items.some(x=>['waiting_credentials','not_submitted'].includes(x.state));
@@ -176,7 +182,9 @@ $('test').onclick=async()=>{
   const body={
     model:$('model').value.trim(),protocol:$('protocol').value,base_url:url,
     rounds:$('rounds').valueAsNumber,concurrency:$('all').checked?'all':$('concurrency').valueAsNumber,
-    candidates:items.map(item=>({name:item.name,api_key:item.key})),
+    candidates:items.map(item=>({name:item.name,api_key:item.key,...(tracked?{stock_id:item.uid}:{})})),
+    ...(tracked?{collection}:{}),...($('drawing').checked?{drawing_probe:true}:{}),
+    ...($('followup').checked?{offer_recheck:true}:{}),
     confirm_live:true,idempotency_key:crypto.randomUUID()
   };
   if($('reference').value) body.reference_channel_id=Number($('reference').value);

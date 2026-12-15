@@ -643,12 +643,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                     data = (await client.get("/api/platform")).json()
                     expected = [] if mode == "channels" else ["protocol-admission", "admission"] if mode == "admission" else [mode]
                     if mode == "stability":
+                        expected.append("fullblood")
                         expected.append("integrity")
                         expected.append("daily-checks")
                         expected.append("channel-monitor")
                     if mode in {"admission", "stability"}:
                         expected.append("token-usage")
                     self.assertEqual([f["id"] for f in data["features"]], expected)
+                    self.assertEqual((await client.get("/fullblood/")).status_code, 200 if mode == "stability" else 404)
                     self.assertEqual((await client.get("/integrity/")).status_code, 200 if mode == "stability" else 404)
                     self.assertEqual((await client.get("/daily-checks/")).status_code, 200 if mode == "stability" else 404)
                     self.assertEqual((await client.get("/channel-monitor/")).status_code, 200 if mode == "stability" else 404)
@@ -690,7 +692,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["features"],
                              ["admission", "stability", "reasoning", "capacity", "diagnosis", "image-quality", "volcengine-admission"])
             platform = (await self.client.get("/api/platform")).json()
-            self.assertEqual([item["id"] for item in platform["features"]], ["protocol-admission", *response.json()["features"], "integrity", "daily-checks", "channel-monitor", "token-usage"])
+            self.assertEqual([item["id"] for item in platform["features"]], ["protocol-admission", *response.json()["features"], "fullblood", "integrity", "daily-checks", "channel-monitor", "token-usage"])
             for feature in platform["features"]:
                 self.assertEqual((await self.client.get(feature["url"])).status_code, 200)
             self.assertTrue(scheduler.status()["running"])

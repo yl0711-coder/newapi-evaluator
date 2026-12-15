@@ -18,7 +18,7 @@ def backup(output: Path):
     try:
         for relative in (
             "channels.db", "channels.key", "admission/reports.db",
-            "stability/stability.db", "stability/secret.key",
+            "stability/stability.db", "stability/secret.key", "fullblood/history.db",
         ):
             source = DATA_DIR / relative
             if not source.exists():

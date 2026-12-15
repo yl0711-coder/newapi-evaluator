@@ -47,13 +47,15 @@ python3 -m venv .venv
 4. **非流式测试**：选择公共渠道、模型及协议，每次执行 4 道推理题和 1 道短答基线，展示答案、可见推理、usage、截断信号和原始响应，可下载 JSON 报告。
 5. **中转站极限测试**：作为工作台的 `/capacity/` 模块运行，覆盖单号、号池、网关、长任务恢复和故障注入。默认只使用本地 Mock；真实接口每次都必须填写临时 Key 并勾选确认，Key 不写入报告或磁盘。支持固定混合批次、持续并发和短／中／长三路实时负载推子。Mock 结果不能解释为真实账号或真实网关容量。
 
-准入题库为六题，新增糖果测试，题意及参考来源见 [准入契约](docs/admission-gpt6.md)。准入测试延续原工具的速度测量和回答展示；它不自动给出完整的业务准入结论。非流式工具检查接口返回的可见文本及结束信号，不能证明模型未公开的内部推理完整性。准入报告在服务器滚动保留最近 100 条，也可主动下载；非流式报告仍只保留在本轮页面中，刷新清空。
+**[满血检测与准入绘图](docs/fullblood.md)** 使用公共渠道与模型。完整工作台在 `/fullblood/` 提供定时巡查、准入复测和测试台账。巡查须预览并确认，每半小时依次测两道绘图题与糖果题，默认显示 48 轮，保留 7 天。绘图质量与推理过程由人核验。准入勾选绘图后每轮每端 8 题，绘图各最多 8192 个输出 Token。勾选复测提醒后，完成时可另行确认 30 分钟后复测候选端。已收录型号先用 ModelTrace v6 核对，严格判定偏离即停止绘图。其余情况继续两道绘图题。每幅图最长 300 秒，复测含断线重试最多 11 次请求。飞书卡片和独立多维表可选，审核后仍由用户手选同步。
+
+准入基础题库为六题，包含糖果测试，题意及参考来源见 [准入契约](docs/admission-gpt6.md)。准入测试延续原工具的速度测量和回答展示；它不自动给出完整的业务准入结论。非流式工具检查接口返回的可见文本及结束信号，不能证明模型未公开的内部推理完整性。准入报告在服务器滚动保留最近 100 条，也可主动下载；非流式报告仍只保留在本轮页面中，刷新清空。
 
 准入报告中的缓存命中率只采用上游上报字段，四种协议的字段、分母和缺失值口径见 [准入缓存命中率](docs/admission-cache-hit-rate.md)。
 
 准入预设新增 **GPT-6 Astra**（`gpt-6-astra`），固定使用 Responses；推理强度 low，每题 `max_output_tokens=4096`（含推理）。技术报告展示推理用量与完成状态。[参数与验证说明](docs/admission-gpt6.md)。
 
-**Gemini 家族准入**沿用六题双端流式对照。在“测试模型”选择 Gemini 4 Carbon、Neon、Hydrogen、Argon，或 Gemini 3 的 Pro、Flash、Flash-Lite 预设。预设默认使用 Chat Completions，双端使用各自的兼容接口地址和相同的模型 ID。Google 官方参照端可使用 `https://generativelanguage.googleapis.com/v1beta/openai`。Gemini Chat 请求给每题至少 4096 个输出 Token，给上游默认思考和正文留出空间。报告区分内容过滤、截断和异常结束。上游明确报告零推理 Token 且流中只有正文时，才计算正文 Token/s。模型清单和接口见 [Google 模型文档](https://aistudio.google.com/docs/models) 与 [OpenAI 兼容接口](https://aistudio.google.com/docs/openai)。
+**Gemini 家族准入**默认沿用六题双端流式对照。在“测试模型”选择 Gemini 4 Carbon、Neon、Hydrogen、Argon，或 Gemini 3 的 Pro、Flash、Flash-Lite 预设。预设默认使用 Chat Completions，双端使用各自的兼容接口地址和相同的模型 ID。Google 官方参照端可使用 `https://generativelanguage.googleapis.com/v1beta/openai`。Gemini Chat 请求给每题至少 4096 个输出 Token，给上游默认思考和正文留出空间。报告区分内容过滤、截断和异常结束。上游明确报告零推理 Token 且流中只有正文时，才计算正文 Token/s。模型清单和接口见 [Google 模型文档](https://aistudio.google.com/docs/models) 与 [OpenAI 兼容接口](https://aistudio.google.com/docs/openai)。
 
 两端也可以选择 **Gemini 原生**。官方渠道的 Base URL 用 `https://generativelanguage.googleapis.com/v1beta`，代理渠道填写自身的版本化 Gemini API 根地址。Eval 通过 `x-goog-api-key` 传递密钥，向 `/models/{model}:streamGenerateContent?alt=sse` 发送同题请求。报告展示正文、上游提供的思考摘要、结束原因和用量。原生流以 `STOP` 和非空正文确认正常返回，缓存命中率使用 `cachedContentTokenCount / promptTokenCount`。任一端使用原生协议时跳过独立的输入 Token 专项，六题仍记录上游上报的用量。 [Google 原生流式接口](https://aistudio.google.com/api-reference/generate-content/stream-generate-content)
 
@@ -67,7 +69,7 @@ python3 -m venv .venv
 
 普通准入使用服务器 FIFO 队列，切页、刷新或关闭浏览器后继续；服务重启后等待补临时 Key，队首等待时阻塞后续。准入及定时监控共用输入 Token 双端对照，固定可信参照需先在 `/token-usage/` 配置。定时默认半小时，Monitor 可通过签名接口立即发起复测并消费持久结果事件；重大异常首次即发布。没有账单证据时只认定用量上报异常。详见 [功能、接口与验收](docs/token-usage-queue.md)。
 
-准入队列、报告和导出显示候选及参照渠道名称、模型、协议与任务编号，创建时冻结名称；历史缺名会明确标注。页面区分排队、队首等原 Key、六题或 Token 专项进度、未完成快照与最终结论，停止按钮标明具体任务。恢复遇到请求构造变化会拒绝继续，已确认及 unknown 不重发。Token 页面空闲每15秒刷新；主动消费者关闭时立即测试不可用，启用的半小时计划独立执行。
+准入队列、报告和导出显示候选及参照渠道名称、模型、协议与任务编号，创建时冻结名称；历史缺名会明确标注。页面区分排队、队首等原 Key、常规题和可选专项进度、未完成快照与最终结论，停止按钮标明具体任务。恢复遇到请求构造变化会拒绝继续，已确认及 unknown 不重发。Token 页面空闲每15秒刷新；主动消费者关闭时立即测试不可用，启用的半小时计划独立执行。
 
 从公共渠道或准入页面进入 `/admission/protocol/`，选择已有渠道或填写 URL 和 Key，手动获取上游模型，再勾选最多5个模型检测。模型列表与常用模型覆盖共用缓存；也可手动输入模型。结果以“模型 × Chat Completions / Responses / Claude Messages”展示，分别查看普通调用、流式、工具及搜索。无需供应商、NewAPI类型或分组配置，不输出配置建议。默认Mock；真实请求需本次明确确认，先预览请求数量。历史报告及JSON/HTML下载保留。详见 [功能说明](docs/protocol-admission.md) 与 [测试清单](docs/protocol-admission-testing.md)。
 
@@ -139,7 +141,7 @@ python -m relay_lab inspect-config --config configs/relay-lab/example.yaml
 
 数据库和主密钥的权限分别为 0600，目录为 0700。SQLite 自身不提供密钥隔离，Fernet 加密和文件权限负责保护；具有服务器文件读取权限的人仍可访问密钥。因此数据目录和备份都不能提交到 Git。工作台没有下载数据库密钥或回显已保存 API Key 的接口。
 
-准入飞书写入通过 `ADMISSION_FEISHU_APP_ID`、`ADMISSION_FEISHU_APP_SECRET`、`ADMISSION_FEISHU_APP_TOKEN` 和 `ADMISSION_FEISHU_TABLE_ID` 配置；四项齐全时启用。默认只写入标题为“渠道”和“测试分组”的两列，标题不同时使用 `ADMISSION_FEISHU_CHANNEL_FIELD`、`ADMISSION_FEISHU_GROUP_FIELD` 调整。外部写入失败不会中断准入测试，记录会留在本地队列并在服务重启后重试。准入写入使用的飞书凭据只允许写入未纳入 Git 的 `.env` 或部署平台密钥配置；公共渠道读表的应用设置在页面单独配置并加密保存。
+旧版准入飞书写入与[满血检测独立多维表](docs/fullblood.md)分别配置。旧版写入通过 `ADMISSION_FEISHU_APP_ID`、`ADMISSION_FEISHU_APP_SECRET`、`ADMISSION_FEISHU_APP_TOKEN` 和 `ADMISSION_FEISHU_TABLE_ID` 配置；四项齐全时启用。默认只写入标题为“渠道”和“测试分组”的两列，标题不同时使用 `ADMISSION_FEISHU_CHANNEL_FIELD`、`ADMISSION_FEISHU_GROUP_FIELD` 调整。外部写入失败不会中断准入测试，记录会留在本地队列并在服务重启后重试。准入写入使用的飞书凭据只允许写入未纳入 Git 的 `.env` 或部署平台密钥配置；公共渠道读表的应用设置在页面单独配置并加密保存。
 
 同一渠道的 `/chat/completions`、`/responses`、`/messages` 等兼容接口地址在写入前会归一为同一个渠道值。飞书多维表格的既有视图按“渠道”字段分组并保存折叠状态后，后续记录会自动进入对应渠道分组；程序不需要额外权限，也不会覆盖历史记录。
 

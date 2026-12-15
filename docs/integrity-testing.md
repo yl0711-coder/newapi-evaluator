@@ -2,10 +2,12 @@
 
 适用规则 `docs/ai-rules` v1.0。本功能属于工作台定时、准入及完整性模块，不改 `relay_lab` 共享引擎；实验室五模式继续纳入既有 E2E 和独立 legacy acceptance。环境、数据、日志、截图和证据使用仓外新目录，不加载业务 `.env`、渠道库、凭据或通知设置。上游源码核对不替代产品测试。
 
-统一入口：`python -B scripts/verify_integrity.py --output <新外置目录>`。独立验收在干净 detached 候选提交增加 `--sha <40位SHA>`，使用独立环境与新数据。`PLAYWRIGHT_MODULE`、`PLAYWRIGHT_BROWSERS_PATH`、`EVAL_TEST_ARTIFACT_ROOT` 和 `TMPDIR` 显式指向仓外；执行器设置 `PYTHON_EXECUTABLE`。执行器保留收集数、退出码、前后源码指纹及首次失败，实施逐组时限和总预算，失败优先汇总。开发32组、3000秒，独立33组、4200秒。输入 Token 与服务器准入队列的合同见 [功能和接口](token-usage-queue.md)，四批报告见 [每日检测合同](../features/daily_checks/README.md)，火山单次验收见 [专项清单](volcengine-admission-testing.md)。
+统一入口：`python -B scripts/verify_integrity.py --output <新外置目录>`。独立验收在干净 detached 候选提交增加 `--sha <40位SHA>`，使用独立环境与新数据。`PLAYWRIGHT_MODULE`、`PLAYWRIGHT_BROWSERS_PATH`、`EVAL_TEST_ARTIFACT_ROOT` 和 `TMPDIR` 显式指向仓外；执行器设置 `PYTHON_EXECUTABLE`。执行器保留收集数、退出码、前后源码指纹及首次失败，实施逐组时限和总预算，失败优先汇总。开发35组、3000秒，独立36组、4200秒。输入 Token 与服务器准入队列的合同见 [功能和接口](token-usage-queue.md)，四批报告见 [每日检测合同](../features/daily_checks/README.md)，火山单次验收见 [专项清单](volcengine-admission-testing.md)。
 
 | suite_id | 入口 | 验证与时限 |
 | --- | --- | --- |
+| drawing-inspect / fullblood-inspect | `scripts/inspect_admission.py --drawing-probe` / `scripts/inspect_fullblood.py` | 八题参数、巡查与复测预算、独立表结构、指纹及零出站，各 60 秒 |
+| fullblood-browser | `scripts/fullblood_ui.cjs` | 真实 Chromium 的三条色块、隔离播放、同题查看、八题导出与复测、人工审核和台账，240 秒 |
 | edge-key-browser | `scripts/edge_key_ui.cjs` | 扩展只新建、临时准入与手动同步，合成站点和独立浏览器配置，120 秒 |
 | channel-monitor-inspect / channel-monitor-browser | `python -m features.channel_monitor inspect-config` / `scripts/channel_monitor_ui.cjs` | 半小时与五次机会规则零发送检查；精确映射、三项启用确认、答错偏离两轮及答对偏离三轮停用、飞书白名单恢复、故障与质量统一四条保护、延迟复测、持久熔断及暂停确认解除、人工锁定、动作依据及390/900/1440布局；60/180秒 |
 | volcengine-admission-inspect / volcengine-admission-browser | `scripts/inspect_volcengine_admission.py` / `scripts/volcengine_admission_ui.cjs` | 11 型号及默认6款、价格与规格、一次提交、样片/报告、确认及只读恢复、390/900/1440布局；60/300秒 |
@@ -27,6 +29,12 @@
 | integrity-timetable-browser | `scripts/integrity_timetable_ui.cjs` | v3同步网格、双空、默认整点/半点48轮及单目标96次首次请求、恢复默认、单目标六轮12次独立请求、零Canary、历史名称倍率、结论及筛选导出、合成演示与窄屏；600秒 |
 | build-container | `scripts/image_quality_container.py --output` | 当前镜像all/image-quality健康、火山11型号及空历史、完整性页面/API、主动默认off、定时状态、离线零出站，自有容器精确清理；900秒 |
 | legacy-acceptance | `scripts/acceptance.py --sha --output` | 仅独立干净SHA，既有实验室全量、持续与混合负载；1200秒 |
+
+## 满血检测与准入绘图
+
+[使用说明](fullblood.md)对应 `tests.test_fullblood`、`tests.test_fullblood_followup`、`tests.test_fullblood_trace` 三个必收集模块。覆盖原题摘要、四协议绘图构造、禁额外提示、传输终态、未知与异常、队列去重、并发领取、暂停、改绑、恢复、七天边界、双题复测与凭据释放、绘图 300 秒时限、ModelTrace v6 数值对照与 3 样本严格判据、断线退避和 11 次上限、偏离零绘图及库外保留双图、签名回调、旧审核不覆盖最新进度、建表回执、写入超时找回与手选同步。
+
+浏览器用隔离 HTTP 服务与可控时钟。巡查 4 个组合各 3 次，普通八题双端 16 次，两项临时分组单端 16 次，一次已收录型号复测 5 次及一次库外复测 2 次，合计 51 次回环模拟模型请求。额外的历史展示夹具不计请求。逐帧对比 SMIL、CSS 和隔离脚本采样，验证放大、定格、恢复及零外部资源访问。复测链接打开后核验并确认审核不写公共库。扩展组使用独立浏览器配置和站点替身，检查登记未测组、预约和手选同步回填。容器组检查页面、静态资源、调度状态及空账本。没有联调真实飞书、计费或线上渠道。
 
 ## 定时采样与结论
 
