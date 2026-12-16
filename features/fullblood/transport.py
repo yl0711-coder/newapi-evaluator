@@ -64,6 +64,8 @@ def _content(data, protocol):
         if message.get("refusal") or choice.get("finish_reason") == "content_filter":
             return "refused", ""
         text = engine._text_value(message.get("content"))
+        if choice.get("finish_reason") == "length":
+            return "truncated", text
         return ("completed" if choice.get("finish_reason") == "stop" else "incomplete"), text
     if protocol == "anthropic":
         if data.get("role") != "assistant" or data.get("type", "message") != "message":
@@ -71,6 +73,8 @@ def _content(data, protocol):
         text = "".join(block["text"] for block in data["content"] if block["type"] == "text")
         if data.get("stop_reason") == "refusal":
             return "refused", text
+        if data.get("stop_reason") == "max_tokens":
+            return "truncated", text
         return ("completed" if data.get("stop_reason") in {"end_turn", "stop_sequence"} else "incomplete"), text
     if protocol == "gemini":
         choice, = data["candidates"]
@@ -79,12 +83,17 @@ def _content(data, protocol):
         if choice["content"].get("role", "model") != "model":
             return "invalid_response", ""
         text = "".join(p.get("text", "") for p in choice["content"]["parts"] if not p.get("thought"))
+        if choice.get("finishReason") == "MAX_TOKENS":
+            return "truncated", text
         return ("completed" if choice.get("finishReason") == "STOP" else "incomplete"), text
     if protocol != "responses" or data.get("status") not in {"completed", "incomplete", "failed"}:
         return "invalid_response", ""
     if data["status"] == "failed":
         return "upstream_error", ""
     text, refused = response_output(data)
+    details = data.get("incomplete_details")
+    if data["status"] == "incomplete" and isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+        return "truncated", text
     if data["status"] == "incomplete" or data.get("incomplete_details"):
         return "incomplete", text
     if refused or data.get("refusal"):

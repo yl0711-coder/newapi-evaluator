@@ -14,7 +14,7 @@
     recheck_failed:'复测任务异常', notice_failed:'复测通知异常',
     execution_failed:'执行异常', deadline:'本轮窗口已结束', network_error:'连接失败', timeout:'请求超时',
     invalid_response:'响应格式异常', empty_response:'没有可见回答', upstream_error:'上游返回错误',
-    refused:'上游拒答', incomplete:'回答未完整结束', unexpected_output:'出现非文本调用',
+    refused:'上游拒答', incomplete:'回答未完整结束', truncated:'输出截断', unexpected_output:'出现非文本调用',
     egress_denied:'出站策略拒绝', response_too_large:'响应超过大小上限', unsupported_encoding:'响应编码不受支持'};
   const issue = new Set(['wrong','review','unknown','error','skipped','generation_failed','timeout','network_error']);
   let data, currentArt = 'drawing-pelican', historyVersion = 0, dialogVersion = 0, configVersion = 0;
@@ -120,7 +120,7 @@
       const detail = await api('samples/' + sample.id);
       if (!host.isConnected || !box.isConnected) return;
       if (!detail.answer) { box.textContent = explain(detail); return; }
-      const figure = DrawingPreview.mount(box,detail.answer,String(detail.id));
+      const figure = DrawingPreview.mount(box,detail.answer,String(detail.id),detail);
       figure.querySelector('img').onclick = () => showSample(detail.id);
     } catch { box.textContent = '预览暂不可用'; }
   }
@@ -224,7 +224,7 @@
       if (sample.question_id !== 'candy' && sample.answer) {
         const picture = el('div');
         root.append(picture);
-        DrawingPreview.mount(picture,sample.answer,String(sample.id));
+        DrawingPreview.mount(picture,sample.answer,String(sample.id),sample);
       }
       root.append(button('同轮同题对比',() => compare(sample),'secondary compare'));
       for (const [title,value] of [['当时的题目',sample.prompt],['原始回答',sample.answer || '尚未收到可见回答']]) {
@@ -263,7 +263,7 @@
           if (detail.prompt !== sample.prompt) { box.textContent = '题面已变更，不能直接对比'; return; }
           if (!detail.answer) return;
           if (detail.question_id === 'candy') box.append(el('pre',detail.answer));
-          else DrawingPreview.mount(box,detail.answer,String(detail.id));
+          else DrawingPreview.mount(box,detail.answer,String(detail.id),detail);
         }).catch(() => { box.textContent = '无法读取'; });
       }
       more.hidden = !rows.length;
@@ -325,6 +325,9 @@
       }
       review.replaceChildren(el('strong','所选目标每轮 ' + result.first_requests + ' 次请求，不自动重试'),
         el('p','启用后每天增加 ' + result.additional_per_day + ' 次，所有已启用模型共 ' + result.total_per_day + ' 次。输入及输出均可能计费。'),
+        el('p','本次确认的组合每幅图最多 ' + result.targets[0].drawing_max_output_tokens +
+          ' 个输出 Token，糖果题最多 ' + result.candy_max_output_tokens + ' 个。每组合每天最多 ' +
+          result.output_limit_per_target_per_day.toLocaleString('zh-CN') + ' 个输出 Token。'),
         el('p','每幅图最长 ' + result.drawing_timeout_seconds + ' 秒，糖果题最长 ' +
           result.timeout_seconds + ' 秒。窗口内按顺序执行，超窗的题目记为未测。'),
         el('p','预计从 ' + stamp(result.next_due) + ' 开始，每天 48 轮。未选中的计划保持原状。'),list);

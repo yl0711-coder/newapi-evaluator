@@ -16,34 +16,41 @@ LEGACY_RECHECK_WINDOW = 600
 RECHECK_WINDOW = 960
 TIMEOUT = 135
 DRAWING_TIMEOUT = 300
-MAX_OUTPUT = 8192
+DRAWING_OUTPUT = 32768
+CANDY_OUTPUT = 8192
+V2_DRAWING_OUTPUT = 8192
 DEFAULT_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol")
 ZONE = timezone(timedelta(hours=8))
 QUESTION_FILE = Path(__file__).with_name("questions.json")
 PELICAN, RANDOM, CANDY = json.loads(QUESTION_FILE.read_text(encoding="utf-8"))
 DRAWINGS = [
     {"id": "drawing-pelican", "title": "鹈鹕骑自行车", "difficulty": "drawing",
-     "max_tokens": MAX_OUTPUT, "prompt": PELICAN},
+     "max_tokens": DRAWING_OUTPUT, "prompt": PELICAN},
     {"id": "drawing-random", "title": "随机骑乘", "difficulty": "drawing",
-     "max_tokens": MAX_OUTPUT, "prompt": RANDOM},
+     "max_tokens": DRAWING_OUTPUT, "prompt": RANDOM},
 ]
 QUESTIONS = [*DRAWINGS, {"id": "candy", "title": "糖果题", "difficulty": "hard",
-                         "max_tokens": MAX_OUTPUT, "prompt": CANDY}]
+                         "max_tokens": CANDY_OUTPUT, "prompt": CANDY}]
 
 
 def timeout_seconds(question):
     return DRAWING_TIMEOUT if question.get("difficulty") == "drawing" else TIMEOUT
 
 
-def contract(*, legacy=False):
-    return {"version": 2, "interval_seconds": INTERVAL, "window_seconds": WINDOW,
+def contract(*, legacy=False, previous=False):
+    # Keep both historical hashes exact. Already confirmed requests must never inherit a higher cap.
+    old = legacy or previous
+    limit = V2_DRAWING_OUTPUT if old else DRAWING_OUTPUT
+    return {"version": 2 if old else 3, "interval_seconds": INTERVAL, "window_seconds": WINDOW,
             "retention_days": RETENTION // 86400, "max_attempts": ATTEMPTS,
             "max_retries_per_channel": 0, "timeout_seconds": TIMEOUT,
             **({} if legacy else {"drawing_timeout_seconds": DRAWING_TIMEOUT}),
             "models": DEFAULT_MODELS, "protocols": ["responses", "openai", "anthropic"],
             "recheck": {"after_seconds": INTERVAL, "window_seconds": LEGACY_RECHECK_WINDOW if legacy else RECHECK_WINDOW,
-                        "requests": len(DRAWINGS), "output_limit": MAX_OUTPUT * len(DRAWINGS)},
-            "reasoning_effort": "low", "max_output_tokens": MAX_OUTPUT,
+                        "requests": len(DRAWINGS), "output_limit": limit * len(DRAWINGS)},
+            "reasoning_effort": "low", "max_output_tokens": limit,
+            **({} if old else {"candy_max_output_tokens": CANDY_OUTPUT,
+                                "output_limit_per_day": sum(q["max_tokens"] for q in QUESTIONS) * (86400 // INTERVAL)}),
             "questions": [{"id": q["id"], "title": q["title"],
                            "sha256": sha256(q["prompt"].encode()).hexdigest()} for q in QUESTIONS]}
 
@@ -67,13 +74,14 @@ def period(now, date=None):
 
 
 def _drawing(text):
-    # Parse the first complete outer SVG. HTML around it need not be well-formed XML.
+    # A complete logo in an HTML page does not establish that the scene was drawn.
     match = re.search(r"<svg\b", text, re.I)
     creates_svg = re.search(r"<script\b", text, re.I) and (
         match or re.search(r"createElement(?:NS)?\s*\([^)]*['\"]svg['\"]", text, re.I))
     failure = ("review", "脚本绘图待预览") if creates_svg else ("generation_failed", "未识别完整 SVG")
     if not match:
         return failure
+    multiple = re.search(r"<svg\b", text[match.end():], re.I) or re.search(r"<canvas\b", text, re.I)
     xml = ElementTree.XMLPullParser(events=("start", "end"))
     depth = 0
     try:
@@ -84,6 +92,8 @@ def _drawing(text):
                 shapes = {"path", "rect", "circle", "ellipse", "line", "use", "polyline", "polygon", "text"}
                 if not any(item.tag.split("}")[-1] in shapes for item in node.iter()):
                     return failure
+                if multiple:
+                    return "review", "包含多个画布，主画作待核"
                 return "generated", "识别到 SVG"
     except (ElementTree.ParseError, ValueError):
         return "generation_failed", "SVG 结构不完整"
@@ -105,6 +115,6 @@ def outcome(question_id, state, answer, permitted):
         return grade(question_id, answer) if permitted else ("skipped", "not_sent")
     if state in {"timeout", "network_error", "unknown"}:
         return state, state
-    if state in {"empty_response", "refused", "incomplete", "unexpected_output", "invalid_response"}:
+    if state in {"empty_response", "refused", "incomplete", "truncated", "unexpected_output", "invalid_response"}:
         return "generation_failed", state
     return "error", state

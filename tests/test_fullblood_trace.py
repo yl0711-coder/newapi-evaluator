@@ -46,10 +46,10 @@ class Offline(unittest.TestCase):
         for name in ("gpt-6.3-astra", "gateway/" + SOL, SOL + "-low", "sample"):
             offer = mt.offer(name, "responses")
             self.assertEqual((offer["trace_requests"], offer["requests"], offer["max_requests"],
-                              offer["max_output_limit"]), (0, 2, 2, 16384))
+                              offer["max_output_limit"]), (0, 2, 2, 65536))
         self.assertEqual(mt.offer("claude-opus-4.7", "anthropic")["trace_model"], "claude-opus-4-7")
         self.assertFalse(mt.offer(SOL, "gemini")["trace_requests"])
-        self.assertEqual(mt.offer(ASTRA, "responses")["max_output_limit"], 34816)
+        self.assertEqual(mt.offer(ASTRA, "responses")["max_output_limit"], 83968)
 
     def test_prompts_are_distinct_and_payload_budget_is_exact(self):
         questions = mt.prepare()
@@ -93,7 +93,7 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         task = await self.submitted(model=model)
         preview = self.r.offer(self.manager, task)
         self.assertEqual([preview[k] for k in ("trace_requests", "requests", "max_requests",
-                                             "output_limit", "max_output_limit")], [3, 5, 11, 22528, 34816])
+                                             "output_limit", "max_output_limit")], [3, 5, 11, 71680, 83968])
         record = self.r.schedule(self.manager, task, fingerprint=preview["fingerprint"], confirm_live=True)
         self.assertFalse(self.manager.offered_key(task))
         self.assertEqual(record["window_seconds"], 960)
@@ -229,6 +229,11 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_record_keeps_two_requests_without_implicit_upgrade(self):
         key = await self.start_trace()
+        limits = []
+        async def old_send(channel, q, before):
+            limits.append(q["max_tokens"])
+            return await self.send(channel, q, before)
+        self.r.sender = old_send
         with self.r.store.connect(True) as db:
             db.execute("UPDATE rechecks SET trace='', contract=? WHERE id=?",
                        (domain.fingerprint(domain.contract(legacy=True)), key))
@@ -236,6 +241,23 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.probes, ["drawing-pelican", "drawing-random"])
         self.assertIsNone(self.r.get(key)["trace"])
         self.assertEqual(self.r.get(key)["window_seconds"], 600)
+        self.assertEqual(limits, [8192,8192])
+
+    async def test_v212_confirmation_preserves_original_budget_with_trace(self):
+        key = await self.start_trace()
+        with self.r.store.connect(True) as db:
+            db.execute("UPDATE rechecks SET contract=? WHERE id=?",
+                       ("0dc8d6b67a5b550b23df82efb06cd564a9c3256a8ff9c1864830103ae5283ec1", key))
+        self.provide([])
+        original = self.r.sender
+        limits = []
+        async def record(channel, q, permit):
+            limits.append(q["max_tokens"])
+            return await original(channel,q,permit)
+        self.r.sender = record
+        await self.finish(key)
+        self.assertEqual(limits, [2048,2048,2048,8192,8192])
+        self.assertEqual(self.r.get(key)["window_seconds"], 960)
 
     async def test_changed_policy_invalidates_confirmation_and_queued_run(self):
         task = await self.submitted(model=SOL)
@@ -316,7 +338,7 @@ class Precheck(FollowupFixture, unittest.IsolatedAsyncioTestCase):
                 transport, "guarded_transport", side_effect=lambda: httpx.MockTransport(reply)):
             await self.finish(key)
         self.assertEqual(dns.call_count,6)
-        self.assertEqual(sent,[2048]*3+[8192]*2)
+        self.assertEqual(sent,[2048]*3+[32768]*2)
         row = self.r.get(key)
         self.assertEqual((row["trace"]["state"], row["trace"]["requests"]), ("match", 3))
         self.assertFalse(row["trace"]["samples"][0]["attempts"][0]["sent"])

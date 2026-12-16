@@ -61,7 +61,7 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
         const task=Number(url.pathname.split('/').at(-2));
         tracking.push({op,body,task});
         if(op==='groups')return route.fulfill({json:{registered:body.groups.length,configured:true}});
-        if(op==='offer')return route.fulfill({json:{task_id:task,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:34816,trace_requests:3}});
+        if(op==='offer')return route.fulfill({json:{task_id:task,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:83968,trace_requests:3}});
         if(op==='recheck'){
           if(phase==='frozen-choice' && task===101 && firstAttempt){
             firstAttempt=false;
@@ -339,7 +339,7 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
     assert(batches.at(-1).drawing_probe && batches.at(-1).offer_recheck);
     assert(await panel.locator('#follow-confirm').isDisabled());
     await panel.locator('#follow-list input').first().check();
-    assert.match(await panel.locator('#follow-count').innerText(),/常规 5 次请求，最多 11 次、34816/);
+    assert.match(await panel.locator('#follow-count').innerText(),/常规 5 次请求，最多 11 次、83968/);
     await panel.locator('#follow-confirm').click();
     await panel.getByText('复测 #17').waitFor();
     phase='frozen-choice';

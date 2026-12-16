@@ -29,7 +29,7 @@
 
 ## 绘图与复测
 
-普通、批量、临时准入均可传严格布尔值 `drawing_probe`，默认 false。每轮每端在原六题后追加两道绘图题，每题输出上限 8192 个 Token，总时限各 300 秒。请先核对额外请求量和费用。原六题的请求参数与幂等摘要不变。临时批次可传 `offer_recheck` 请求在成功后暂存候选 Key 等待选择，该选项本身不预约。复测由工作台鉴权的独立预览与确认接口完成。预览给出 `requests`、`max_requests`、`max_output_limit` 与 `trace_requests`。含 ModelTrace v6 和断线重试最多 11 次，详见 [满血检测](fullblood.md)。
+普通、批量、临时准入均可传严格布尔值 `drawing_probe`，默认 false。每轮每端在原六题后追加两道绘图题，每题输出上限 32768 个 Token，总时限各 300 秒。请先核对额外请求量和费用。原六题的请求参数与幂等摘要不变。临时批次可传 `offer_recheck` 请求在成功后暂存候选 Key 等待选择，该选项本身不预约。复测由工作台鉴权的独立预览与确认接口完成。预览给出 `requests`、`max_requests`、`max_output_limit` 与 `trace_requests`。含 ModelTrace v6 和断线重试最多 11 次，详见 [满血检测](fullblood.md)。
 
 ## 临时分组准入
 

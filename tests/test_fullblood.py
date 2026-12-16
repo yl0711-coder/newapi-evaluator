@@ -33,7 +33,13 @@ class ProductContracts(unittest.TestCase):
         self.assertEqual(len(enabled), 8)
         self.assertEqual(enabled[:6], engine.QUESTIONS)
         self.assertEqual(engine.questions_for(True, True), enabled + engine.INJECTION_PROBES)
-        self.assertEqual([q["max_tokens"] for q in enabled[6:]], [8192, 8192])
+        self.assertEqual([q["max_tokens"] for q in enabled[6:]], [32768, 32768])
+        self.assertEqual(domain.QUESTIONS[-1]["max_tokens"], 8192)
+        self.assertEqual(domain.contract()["output_limit_per_day"], 3538944)
+        self.assertEqual(domain.fingerprint(domain.contract(previous=True)),
+                         "ea944b540902b46ec30e7243dcf59c872c1e308aaeb44dd240349a06eac047c6")
+        self.assertEqual(domain.fingerprint(domain.contract(legacy=True)),
+                         "e7f8b6732f5f0849c19054b1e71726bb5f6840e6eeb6c8b6315e440cf4f8637c")
         self.assertEqual(domain.PELICAN,
             "请用 SVG 绘制一只骑自行车的鹈鹕。\n只输出完整、可独立渲染的 SVG 代码，不要解释，不要调用图像生成工具。")
         self.assertEqual(hashlib.sha256(domain.RANDOM.encode()).hexdigest(), "e0bc380236fb70e68933e7f596c33b2043f9ba4090541e9a1b15a11248227845")
@@ -46,12 +52,16 @@ class ProductContracts(unittest.TestCase):
                            model="gemini-synthetic" if protocol == "gemini" else "synthetic-model")
             for q in domain.DRAWINGS:
                 body = engine.build_payload(engine.EndpointConfig(**channel), q)
+                metrics = engine._request_metrics(engine.EndpointConfig(**channel), body, drawing=True)
+                self.assertEqual(metrics["max_output_tokens"], 32768)
                 url, headers, followup = transport.request_parts(channel, q)
                 for data in (body, followup):
                     self.assertFalse({"instructions","system","systemInstruction"} & data.keys())
                     self.assertNotIn("system", json.dumps(data))
                     self.assertEqual(json.dumps(data,ensure_ascii=False).count(json.dumps(q["prompt"],ensure_ascii=False)), 1)
-                    self.assertIn("8192", json.dumps(data))
+                    cap = (data["generationConfig"]["maxOutputTokens"] if protocol == "gemini" else
+                           data["max_output_tokens"] if protocol == "responses" else data["max_tokens"])
+                    self.assertEqual(cap, 32768)
                 self.assertFalse(followup.get("stream"))
                 self.assertNotIn("stream_options", followup)
                 self.assertNotIn("synthetic-model-key", url)
@@ -62,6 +72,8 @@ class ProductContracts(unittest.TestCase):
     def test_grade_separates_shape_structure_and_answer(self):
         self.assertEqual(domain.grade("drawing-pelican", ART)[0], "generated")
         self.assertEqual(domain.grade("drawing-random", "<html>"+ART+"</html>")[0], "generated")
+        for scene in ("<svg><g/></svg>", "<canvas></canvas>"):
+            self.assertEqual(domain.grade("drawing-random", "<header>"+ART+"</header>"+scene)[0], "review")
         for value in ("", "<svg/>", "<svg><path></svg>", "hello"):
             self.assertEqual(domain.grade("drawing-random", value)[0], "generation_failed")
         self.assertEqual(domain.grade("drawing-random", "<script>f()</script>")[0], "generation_failed")
@@ -92,6 +104,15 @@ class ProductContracts(unittest.TestCase):
         self.assertEqual(parse(response(ART)), ("completed", ART))
         self.assertNotIn(secret, parse(response(ART+secret))[1])
         self.assertEqual(parse(response("partial","incomplete")), ("incomplete","partial"))
+        for protocol, data in (
+            ("responses", {**response(ART, "incomplete"), "incomplete_details": {"reason":"max_output_tokens"}}),
+            ("openai", {"choices":[{"message":{"content":ART}, "finish_reason":"length"}]}),
+            ("anthropic", {"role":"assistant","content":[{"type":"text","text":ART}],"stop_reason":"max_tokens"}),
+            ("gemini", {"candidates":[{"content":{"parts":[{"text":ART}]},"finishReason":"MAX_TOKENS"}]}),
+        ):
+            state, text = parse(data, protocol)
+            self.assertEqual((state, text), ("truncated", ART))
+            self.assertEqual(domain.outcome("drawing-random", state, text, True), ("generation_failed", "truncated"))
         bad = response(ART)
         bad["output"][0]["role"] = "user"
         self.assertEqual(parse(bad)[0], "invalid_response")
@@ -135,6 +156,27 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         if self.service.worker:
             await self.service.worker
         return self.service.history()["targets"]
+
+    async def test_existing_schedule_only_changes_drawing_budget_after_confirmation(self):
+        service = self.service
+        limits = []
+        async def record(channel, q, before):
+            limits.append(q["max_tokens"])
+            return await self.send(channel, q, before)
+        service.sender = record
+        with self.registry.connect() as conn:
+            target = service._resolve(self.channel["id"], "gpt-6-astra", conn)
+            old, _ = service._binding(self.channel["id"], "gpt-6-astra", conn)
+        old["identity"] = domain.fingerprint([target.snapshot, target.channel["status"], domain.contract(previous=True)])
+        self.now = service.store.enable([{**old,"revision":0}],self.now)
+        preview = service.configure([1], ["gpt-6-astra"])
+        self.assertEqual(preview["targets"][0]["action"], "rebind")
+        self.assertEqual(preview["output_limit_per_target_per_day"], 3538944)
+        await self.cycle()
+        self.assertEqual(limits, [8192,8192,8192])
+        self.now = self.enable()["next_due"]
+        await self.cycle()
+        self.assertEqual(limits[3:], [32768,32768,8192])
 
     async def test_request_math_order_and_no_double_debit(self):
         s = self.service

@@ -193,6 +193,8 @@ class ResponsesMeasurementTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["status"], "incomplete_stream")
 
     async def test_incomplete_reason_refusal_and_filter_are_distinct(self):
+        result, _ = await self.measure(event("response.output_text.delta", delta="partial"), terminal("incomplete"))
+        self.assertEqual(result["status"], "incomplete_response")
         for reason, expected in [("max_output_tokens", "truncated"), ("content_filter", "refused"),
                                  ("other", "incomplete_response")]:
             result, _ = await self.measure(event("response.output_text.delta", delta="partial"),

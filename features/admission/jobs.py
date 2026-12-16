@@ -528,7 +528,10 @@ class AdmissionManager:
             for row in report["responses"]:
                 if (row["round"], row["question_id"], row["side"]) == (event["round"], event["question_id"], event["side"]):
                     for field in ("content", "reasoning"):
-                        row[field] = (row[field] + event.get(field, ""))[:200_000]
+                        value = row[field] + event.get(field, "")
+                        if field == "content" and len(value) > 200_000:
+                            row["content_truncated"] = True
+                        row[field] = value[:200_000]
                     break
         elif event["type"] == "raw_response":
             for row in report["responses"]:

@@ -13,7 +13,7 @@
 <label>Base URL<input id="reference-url" readonly></label><label>请求模型<input id="reference-model" data-model-catalog data-model-protocol="reference-protocol" required></label><label>协议<select id="reference-protocol"><option value="openai">OpenAI Chat Completions</option><option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option><option value="gemini">Gemini 原生</option></select></label><p class="hint">双方必须使用相同的请求模型名；协议可按渠道接口填写。每个题对的题目、系统提示与生成参数保持一致。</p></fieldset></div>
 <div class="drawing-option">
 <label><input id="drawing-probe" type="checkbox"> 绘图专项 · 鹈鹕骑自行车 + 随机骑乘</label>
-<p class="hint" id="drawing-budget">选中后，每轮每端增加两题，绘图题每题最长 300 秒，最多 8192 个输出 Token。画作和骑乘方向由人工判断。</p>
+<p class="hint" id="drawing-budget">正在读取绘图题预算…</p>
 <details><summary>查看两道原题</summary><div id="drawing-questions"></div></details>
 </div>
 <div class="drawing-option" id="offer-option" hidden>
@@ -26,7 +26,7 @@
 <dialog id="recheck-offer" aria-labelledby="recheck-title">
   <h2 id="recheck-title">半小时后再测一次？</h2>
   <p id="recheck-target"></p>
-  <p class="hint">确认后 30 分钟仅复测候选端一次。鹈鹕和随机骑乘各限 300 秒、8192 个输出 Token。不会自动开通巡检或上线渠道。</p>
+  <p class="hint">确认后 30 分钟仅复测候选端一次。鹈鹕和随机骑乘各限 300 秒、32768 个输出 Token。不会自动开通巡检或上线渠道。</p>
   <p id="recheck-trace" class="hint"></p>
   <p id="recheck-cost"></p>
   <p id="recheck-delivery"></p>

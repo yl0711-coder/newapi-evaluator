@@ -873,6 +873,35 @@ class AdmissionQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["report"]["reference"]["name"], original_name)
         self.assertTrue(all("name" not in payload for _, payload in self.sent))
 
+    async def test_answer_budget_is_separate_from_raw_and_reasoning_budgets(self):
+        identity = dict(round=1, question_id="drawing-random", side="candidate")
+        row = dict(identity, content="", reasoning="", raw_response_truncated=True)
+        report = {"responses": [row]}
+        with patch.object(self.manager.store, "checkpoint"):
+            self.manager._record(1, report, dict(identity, type="chunk", content="画"*200_000, reasoning="r"*200_001))
+            self.assertFalse(api.ReportResponseInput(**row).content_truncated)
+            self.manager._record(1, report, dict(identity, type="chunk", content="尾"))
+            self.manager._record(1, report, dict(identity, type="chunk", reasoning="x"))
+        self.assertTrue(api.ReportResponseInput(**row).content_truncated)
+        self.assertEqual(row["content"], "画"*200_000)
+        self.assertEqual(len(row["reasoning"]), 200_000)
+
+    async def test_frozen_drawings_keep_original_budget_without_trusting_arbitrary_caps(self):
+        await self.manager.stop()
+        body = self.body()
+        body.drawing_probe = True
+        with patch.object(engine, "DRAWINGS", [dict(q, max_tokens=8192) for q in engine.DRAWINGS]):
+            job = await self.manager.enqueue(body)
+        config = self.manager.store.get(job["id"])["configuration"]
+        self.manager._verify_contract(config)
+        self.assertEqual([q["max_tokens"] for q in engine.configured_questions(config)[-2:]], [8192,8192])
+        self.assertEqual([q["max_tokens"] for q in engine.questions_for(False, True)[-2:]], [32768,32768])
+        config["request_contract"]["requests"][-1]["body"]["max_tokens"] = 9000
+        from features.admission import request_contract
+        config["request_contract_fingerprint"] = request_contract.fingerprint(config["request_contract"])
+        with self.assertRaises(Conflict):
+            self.manager._verify_contract(config)
+
     async def test_remediation_contract_rejects_variants_payload_headers_and_legacy(self):
         import copy
         from features.admission import request_contract

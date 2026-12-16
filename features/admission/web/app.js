@@ -299,10 +299,13 @@ function renderTechnicalEvidence() {
       block.append(Workbench.node('h3',`${names[side]} · ${endpointText(report[side])}`),Workbench.node('p',responseStatus(measurement),'hint endpoint-status'));
       if (measurement.upstream_error_message) block.append(Workbench.node('p',`上游错误信息：${measurement.upstream_error_message}`,'upstream-error-message'));
       if (measurement.upstream_error_truncated) block.append(Workbench.node('p','上游错误字段超过保存预算，已截断。','notice upstream-error-truncated'));
-      if (question.difficulty === 'drawing' && response.content) {
+      if (question.difficulty === 'drawing' && (response.content || measurement.status === 'truncated')) {
         const artwork = Workbench.node('div','','admission-artwork');
         block.append(artwork);
-        DrawingPreview.mount(artwork, response.content, key + ':' + response.content);
+        DrawingPreview.mount(artwork, response.content, key + ':' + response.content,
+          {...measurement, content_truncated:response.content_truncated});
+      } else if (response.content_truncated) {
+        block.append(Workbench.node('p','最终回答超过本地保存上限，仅保留前 20 万字符。','notice'));
       }
       block.append(rawResponseBlock(response,measurement),answerBox,reasoningBox,metrics);
       if (measurement.error) {
@@ -376,7 +379,7 @@ function reportHtml(source, technical) {
     details = (source.pairs || []).map(pair=>`<details${reportSides(source).some(side=>hasResponseError(measurements.get(`${pair.round}:${pair.question_id}:${side}`) || {})) ? ' open' : ''}><summary>${escapeHtml(`第 ${pair.round} 轮 · ${pair.title} · ${pair.round_role === 'warmup' ? '预热' : '有效评测'}`)}</summary><div class="two">${reportSides(source).map(side=>{
       const key = `${pair.round}:${pair.question_id}:${side}`, response = responses.get(key) || {}, measurement = measurements.get(key) || {};
       const speed = measurement.speed_data_valid ? measurement.tokens_per_second : `不可用${measurement.speed_invalid_reason ? `（${measurement.speed_invalid_reason}）` : ''}`;
-      return `<section><h3>${escapeHtml(names[side] + " · " + endpointText(source[side]))}</h3><p class="endpoint-status">状态：${escapeHtml(responseStatus(measurement))}</p>${measurement.upstream_error_message ? `<p class="upstream-error-message">上游错误信息：${escapeHtml(measurement.upstream_error_message)}</p>` : ''}${measurement.upstream_error_truncated ? '<p class="notice upstream-error-truncated">上游错误字段超过保存预算，已截断。</p>' : ''}<h4>渠道原始响应</h4>${response.raw_response_truncated ? '<p class="notice raw-truncated">原始响应超过保存预算，仅保留开头和结尾，中间已省略（最多 16 KiB）。</p>' : ''}<pre class="raw-response-body">${preHtml(response.raw_response ?? '')}</pre><h4>最终回答原文</h4><pre class="answer-response-body">${preHtml(response.content ?? '')}</pre><h4>上游返回的推理内容</h4><pre>${escapeHtml(response.reasoning || '上游未提供独立推理字段')}</pre><p>首次可见输出：${escapeHtml(duration(measurement.ttft_ms))}；首次答案正文：${escapeHtml(duration(measurement.first_answer_ms))}；完整响应：${escapeHtml(duration(measurement.total_ms))}；Token/s：${escapeHtml(speed)}</p>${(['responses', 'gemini'].includes(measurement.request_protocol) ? [['实际输出 Token',measurement.output_tokens ?? '未提供'], ...generationMetrics(measurement)] : []).concat(cacheMetrics(measurement)).map(([label,value]) => `<p>${escapeHtml(label)}：${escapeHtml(value)}</p>`).join('')}${measurement.error ? `<details class="local-diagnostic"><summary>检测诊断（本地记录）</summary><pre>${escapeHtml(measurement.error)}</pre></details>` : ''}</section>`;
+      return `<section><h3>${escapeHtml(names[side] + " · " + endpointText(source[side]))}</h3><p class="endpoint-status">状态：${escapeHtml(responseStatus(measurement))}</p>${measurement.upstream_error_message ? `<p class="upstream-error-message">上游错误信息：${escapeHtml(measurement.upstream_error_message)}</p>` : ''}${measurement.upstream_error_truncated ? '<p class="notice upstream-error-truncated">上游错误字段超过保存预算，已截断。</p>' : ''}<h4>渠道原始响应</h4>${response.raw_response_truncated ? '<p class="notice raw-truncated">原始响应超过保存预算，仅保留开头和结尾，中间已省略（最多 16 KiB）。</p>' : ''}<pre class="raw-response-body">${preHtml(response.raw_response ?? '')}</pre><h4>最终回答原文</h4>${response.content_truncated ? '<p class="notice">最终回答超过本地保存上限，仅保留前 20 万字符。</p>' : ''}<pre class="answer-response-body">${preHtml(response.content ?? '')}</pre><h4>上游返回的推理内容</h4><pre>${escapeHtml(response.reasoning || '上游未提供独立推理字段')}</pre><p>首次可见输出：${escapeHtml(duration(measurement.ttft_ms))}；首次答案正文：${escapeHtml(duration(measurement.first_answer_ms))}；完整响应：${escapeHtml(duration(measurement.total_ms))}；Token/s：${escapeHtml(speed)}</p>${(['responses', 'gemini'].includes(measurement.request_protocol) ? [['实际输出 Token',measurement.output_tokens ?? '未提供'], ...generationMetrics(measurement)] : []).concat(cacheMetrics(measurement)).map(([label,value]) => `<p>${escapeHtml(label)}：${escapeHtml(value)}</p>`).join('')}${measurement.error ? `<details class="local-diagnostic"><summary>检测诊断（本地记录）</summary><pre>${escapeHtml(measurement.error)}</pre></details>` : ''}</section>`;
     }).join('')}</div></details>`).join('');
   }
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>准入测试报告</title><style>*{box-sizing:border-box}body{max-width:1100px;margin:32px auto;padding:20px;font:16px/1.6 sans-serif;color:#172c29;overflow-wrap:anywhere}.headline{padding:18px;background:#e5eee7;border-left:5px solid #0a675d}.cards,.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.cards{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}section,.card{min-width:0}.card,details{border:1px solid #d7ded5;border-radius:8px;padding:14px;margin:12px 0}.card small,.card strong{display:block}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #d7ded5;text-align:left}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5ef;padding:12px}.notice{padding:10px;background:#f7f0df}.upstream-error-message{max-height:160px;overflow:auto;white-space:pre-wrap}@media(max-width:700px){.cards,.two{grid-template-columns:1fr}}</style><h1>准入测试报告</h1><p>候选：${escapeHtml(endpointText(source.candidate))}<br>参照：${escapeHtml(endpointText(source.reference))}</p><p>${escapeHtml(evidence.coverage_complete ? "完整报告" : "未完成快照：仅包含当前已记录证据")}</p><p>${escapeHtml(source.created_at)} · ${escapeHtml(reportStatus[source.status] || source.status)}</p><div class="headline"><h2>${escapeHtml(summary.overall?.label || '证据不足')}</h2><p>能力由人员阅读逐题回答后判断，系统不自动给出准入决定。</p></div>${tokenSection}<div class="cards">${cards}</div><ul>${explanations.map(item=>`<li>${escapeHtml(item)}</li>`).join('')}</ul><h2>逐题摘要</h2><table><thead><tr><th>题目</th><th>异常归因</th><th>速度</th><th>能力</th></tr></thead><tbody>${pairRows}</tbody></table>${details}</html>`;
@@ -507,11 +510,16 @@ $('export-technical-html').addEventListener('click',()=>report&&Workbench.downlo
     $('drawing-questions').append(Workbench.node('h3',q.title),Workbench.node('pre',q.prompt));
   }
   function showDrawingBudget() {
+    if (!drawingQuestions.length) {
+      $('drawing-probe').disabled = true;
+      $('drawing-budget').textContent = '当前版本未提供绘图专项。';
+      return;
+    }
     const checked = $('drawing-probe').checked;
     $('start').textContent = checked ? '创建八题准入任务' : '创建六题准入任务';
     const extra = Number($('rounds').value) * drawingQuestions.length * 2;
     $('drawing-budget').textContent = (checked ? '每轮八题，双端合计增加 ' + extra + ' 次请求。' : '选中后每轮每端增加两题。')
-      + '绘图题每题最长 300 秒，最多 8192 个输出 Token，可能明显增加费用。生成成功不代表画质合格，请人工核验骑乘关系。';
+      + '绘图题每题最长 300 秒，最多 ' + drawingQuestions[0].max_tokens + ' 个输出 Token，可能明显增加费用。画质和骑乘关系请人工核验。';
   }
   $('drawing-probe').addEventListener('change',showDrawingBudget);
   $('rounds').addEventListener('change',showDrawingBudget);

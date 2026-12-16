@@ -1,4 +1,4 @@
-/* Both report views use image mode. No model markup or script enters the workbench DOM. */
+/* Art uses image mode. The optional page view is a scriptless, isolated reconstruction. */
 window.DrawingPreview = (() => {
   const NS = 'http://www.w3.org/2000/svg';
   const limit = 260000;
@@ -9,15 +9,42 @@ window.DrawingPreview = (() => {
     return template.content;
   }
 
-  function picture(markup) {
-    if (typeof markup !== 'string' || markup.length > limit || !/<\/svg\s*>/i.test(markup)) return '';
-    const tree = inert(markup);
-    const svg = tree.querySelector('svg');
-    if (!svg || svg.namespaceURI !== NS) return '';
-    const outside = Array.from(tree.querySelectorAll('style')).filter(s => !s.closest('svg'));
-    if (outside.length) {
+  function area(svg) {
+    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    const length = (key, i) => {
+      const value = (svg.getAttribute(key) || '').trim();
+      return /^(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/i.test(value) ? parseFloat(value)
+        : box.length === 4 ? box[i] : NaN;
+    };
+    const width = length('width',2), height = length('height',3);
+    if (width <= 0 || height <= 0) return 0;
+    return Number.isFinite(width * height) ? Math.min(width * height, 1e9) : null;
+  }
+
+  function mainCanvas(tree) {
+    // Rank only outer canvases, never a nested component, sprite sheet or toolbar icon.
+    // Select before testing for shapes: an empty script canvas must not fall back to a logo.
+    let best, score = -1;
+    const roots = [...tree.querySelectorAll('svg')].filter(s => s.namespaceURI === NS &&
+      !s.parentElement?.closest('svg,button,nav,template,iframe,object') &&
+      !s.closest('[hidden],[display="none"]'));
+    for (const svg of roots) {
+      const size = area(svg);
+      const names = [svg.id,svg.getAttribute('class'),svg.parentElement?.id,svg.parentElement?.className].join(' ');
+      const decoration = /(?:^|[\s_-])(?:logo|icon|brand|avatar|toolbar)(?:[\s_-]|$)/i.test(names);
+      if (size === 0 || (decoration && (svg.parentElement || roots.length > 1)) ||
+          (svg.closest('header,footer') && (size === null || size <= 64 * 64))) continue;
+      const artwork = /(?:^|[\s_-])(?:art|canvas|scene|stage|illustration|drawing)(?:[\s_-]|$)/i.test(names);
+      const rank = (size ?? 128 * 128) + (artwork ? 1 : 0);
+      if (rank > score) { best = svg; score = rank; }
+    }
+    return best;
+  }
+
+  function svgImage(svg, css) {
+    if (css) {
       const styles = document.createElementNS(NS, 'style');
-      styles.textContent = outside.map(s => s.textContent).join('\n');
+      styles.textContent = css;
       svg.prepend(styles);
     }
     const nodes = [svg, ...svg.querySelectorAll('*')];
@@ -38,7 +65,8 @@ window.DrawingPreview = (() => {
             || /@import|url\(\s*['"]?[^#'")\s]/i.test(a.value)) n.removeAttributeNode(a);
       }
     }
-    if (!svg.querySelector('path,circle,rect,line,polyline,polygon,ellipse,use,text')) return '';
+    if (![...svg.querySelectorAll('path,circle,rect,line,polyline,polygon,ellipse,use,text')]
+      .some(n => !n.closest('defs,symbol,clipPath,mask,pattern,marker'))) return '';
     svg.removeAttribute('xmlns');
     svg.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', NS);
     if (!svg.hasAttribute('viewBox')) {
@@ -46,6 +74,73 @@ window.DrawingPreview = (() => {
       if (w > 0 && h > 0 && Number.isFinite(w + h)) svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
     }
     return new XMLSerializer().serializeToString(svg);
+  }
+
+  const frameURL = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  const sharedStyles = tree => [...tree.querySelectorAll('style')].filter(s => !s.closest('svg'))
+    .map(s => s.textContent).join('\n');
+  function picture(markup) {
+    if (typeof markup !== 'string' || markup.length > limit || !/<\/svg\s*>/i.test(markup)) return '';
+    const tree = inert(markup);
+    if (tree.querySelectorAll('*').length > 5000) return '';
+    const svg = mainCanvas(tree);
+    return svg ? svgImage(svg, sharedStyles(tree)) : '';
+  }
+
+  // No source HTML is passed directly to srcdoc. Keep only passive layout, text, inline CSS
+  // and isolated SVG images. Drop navigation, form fields, nested documents and resource hints.
+  const pageTags = new Set(('main header footer nav section article aside div span p strong em b i small ' +
+    'h1 h2 h3 h4 h5 h6 br hr ul ol li dl dt dd pre code blockquote figure figcaption table thead tbody ' +
+    'tfoot tr th td a label button details summary time mark sub sup style').split(' '));
+  function pageSnapshot(markup) {
+    const tree = inert(markup);
+    if (tree.querySelectorAll('*').length > 5000) return '';
+    const css = sharedStyles(tree);
+    const html = 'http://www.w3.org/1999/xhtml';
+    let remaining = 1000000;
+    const clean = (root, depth) => {
+      if (depth > 80) throw Error('layout depth');
+      for (const node of [...root.children]) {
+        const tag = node.localName;
+        if (node.namespaceURI === NS && tag === 'svg') {
+          const size = area(node);
+          const img = tree.ownerDocument.createElement('img');
+          for (const a of ['id','class','style','width','height']) {
+            if (node.hasAttribute(a)) img.setAttribute(a,node.getAttribute(a));
+          }
+          if (css.length > remaining) throw Error('style budget');
+          const svg = size !== 0 && svgImage(node,css);
+          if (!svg) { node.remove(); continue; }
+          const url = frameURL(svg);
+          remaining -= url.length;
+          if (remaining < 0) throw Error('image budget');
+          img.setAttribute('src',url);
+          img.alt = 'SVG';
+          node.replaceWith(img);
+          continue;
+        }
+        if (node.namespaceURI !== html || !pageTags.has(tag)) { node.remove(); continue; }
+        for (const a of [...node.attributes]) {
+          if (!/^(class|id|style|lang|dir|colspan|rowspan|open)$/.test(a.name)) node.removeAttributeNode(a);
+        }
+        if (tag === 'button') node.disabled = true;
+        if (tag === 'style') {
+          // Re-serialization must never allow a raw-text closing tag to change parser context.
+          node.textContent = node.textContent.replaceAll('<','\\3c ');
+        } else clean(node,depth + 1);
+      }
+    };
+    clean(tree,0);
+    const template = document.createElement('template');
+    template.content.append(tree);
+    const result = template.innerHTML;
+    if (!result.trim() || result.length > 1300000) return '';
+    return '<!doctype html><html><head><meta charset="utf-8">' +
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; ' +
+      'style-src \'unsafe-inline\'; img-src data:; connect-src \'none\'; frame-src \'none\'; ' +
+      'base-uri \'none\'; form-action \'none\'"><meta name="referrer" content="no-referrer">' +
+      '<style>body{overflow-wrap:anywhere}img{max-width:100%;object-fit:contain}img:not([width]){height:auto}</style></head><body>' +
+      result + '</body></html>';
   }
 
   // This trusted relay runs only inside an opaque sandbox. The worker has no browsing context,
@@ -71,6 +166,7 @@ window.DrawingPreview = (() => {
 
   function replay(source, seed) {
     const tree = inert(source);
+    if (tree.querySelectorAll('*').length > 5000) return Promise.resolve(null);
     const scripts = [...tree.querySelectorAll('script')].filter(s => !s.src && !s.hasAttribute('src')
       && /^(?:module|(?:text|application)\/javascript)?$/i.test((s.getAttribute('type') || '').trim())).map(s => s.textContent);
     if (!scripts.length) return Promise.resolve(null);
@@ -211,13 +307,13 @@ window.DrawingPreview = (() => {
     };
   }
 
-  function enlarge(source, seed) {
+  function dialog(heading) {
     const modal = document.createElement('dialog');
     modal.className = 'drawing-zoom';
-    modal.setAttribute('aria-label','放大预览');
+    modal.setAttribute('aria-label',heading);
     const top = document.createElement('div'), title = document.createElement('strong');
     top.className = 'dialog-heading';
-    title.textContent = '画作预览';
+    title.textContent = heading;
     const close = document.createElement('button');
     close.type = 'button'; close.className = 'secondary'; close.textContent = '关闭预览';
     close.onclick = () => modal.close();
@@ -227,32 +323,72 @@ window.DrawingPreview = (() => {
     modal.onclose = () => modal.remove();
     document.body.append(modal);
     modal.showModal();
-    mount(stage,source,seed,false);
+    return stage;
   }
 
-  function mount(host, source, seed = '', zoomable = true) {
+  function showPage(markup, message) {
+    const stage = dialog('网页预览');
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = message + '只读预览，外链和交互脚本已禁用。';
+    stage.append(note);
+    try {
+      const page = pageSnapshot(markup);
+      if (!page) throw Error('no page');
+      const frame = document.createElement('iframe');
+      frame.setAttribute('sandbox','');
+      frame.referrerPolicy = 'no-referrer';
+      frame.className = 'drawing-page';
+      frame.title = '模型返回的网页布局';
+      frame.srcdoc = page;
+      stage.append(frame);
+    } catch {
+      note.textContent = '无法安全还原网页，请查看回答代码。';
+    }
+  }
+
+  function mount(host, source, seed = '', evidence = {}, zoomable = true) {
     const figure = document.createElement('figure');
     figure.className = 'drawing-preview';
     const img = document.createElement('img');
     img.alt = '';
-    const label = document.createElement('figcaption');
+    const label = document.createElement('span');
     label.textContent = '正在读取画作';
     const pause = document.createElement('button');
     pause.type = 'button'; pause.className = 'secondary'; pause.textContent = '定格'; pause.hidden = true;
     const zoom = document.createElement('button');
     zoom.type = 'button'; zoom.className = 'secondary enlarge'; zoom.textContent = '放大'; zoom.hidden = true;
+    const page = document.createElement('button');
+    page.type = 'button'; page.className = 'secondary view-page'; page.textContent = '网页预览'; page.hidden = true;
+    const truncated = evidence.status === 'truncated' || evidence.reason === 'truncated';
+    const incomplete = truncated || evidence.reason === 'incomplete' ||
+      ['incomplete_response','incomplete_stream'].includes(evidence.status) || evidence.ok === false;
+    const warning = (truncated ? '输出截断，画作未完成。' : incomplete ? '未确认回答完整，画作可能不完整。' : '')
+      + (evidence.content_truncated ? '回答超过本地保存上限，仅保留前 20 万字符。' : '');
+    if (warning) {
+      const notice = document.createElement('p');
+      notice.className = 'drawing-warning';
+      notice.textContent = warning;
+      const cap = evidence.max_output_tokens ?? evidence.max_tokens;
+      if (truncated && Number.isSafeInteger(cap) && cap > 0) {
+        notice.textContent += '本次输出上限 ' + cap + ' 个 Token。';
+      }
+      figure.append(notice);
+    }
     if (zoomable) {
-      img.onclick = zoom.onclick = () => enlarge(source,seed);
+      img.onclick = zoom.onclick = () => mount(dialog('画作预览'),source,seed,evidence,false);
       img.style.cursor = 'zoom-in';
     }
-    figure.append(img,label,pause,zoom);
+    const controls = document.createElement('figcaption');
+    controls.className = 'drawing-controls';
+    controls.append(label,pause,zoom,page);
+    figure.append(img,controls);
     host.replaceChildren(figure);
     let stopped = false, didStart = false, timer, still;
-    const frameURL = svg => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
     const fail = () => {
       clearInterval(timer);
       img.hidden = pause.hidden = zoom.hidden = true;
-      label.textContent = '无法安全预览，请查看回答代码';
+      label.textContent = !page.hidden ? '未能还原主画布' : '无法安全预览，请查看回答代码';
       figure.dataset.motion = 'unknown';
     };
     async function start() {
@@ -262,10 +398,25 @@ window.DrawingPreview = (() => {
         if (!source || source.length > limit) return fail();
         const code = source.trim().replace(/^\x60\x60\x60(?:html|svg|xml)?\s*/i, '').replace(/\s*\x60\x60\x60$/, '');
         const scripted = /<script\b/i.test(code);
+        const hasPage = /<(?:html|body|main|header|section|div|article|figure|p|h[1-6]|table|ul|ol|button|canvas)\b/i.test(code);
+        if (hasPage) {
+          page.hidden = false;
+          page.onclick = () => showPage(code, warning + (scripted ? '显示原始排版，未还原脚本。' : ''));
+        }
+        if (warning) {
+          img.hidden = true;
+          label.textContent = hasPage ? '可查看已返回的网页片段' : '请查看已返回的回答代码';
+          figure.dataset.motion = 'incomplete';
+          return;
+        }
         const rendered = scripted ? await replay(code, seed || code) : null;
         if (!figure.isConnected) return;
         const frames = [...new Set(rendered || [])];
         const safe = new Map(frames.map(s => [s, picture(s)]));
+        const firstPaint = frames.find(s => safe.get(s));
+        if (hasPage && firstPaint) {
+          page.onclick = () => showPage(firstPaint, '使用隔离采样的首个可见画面。');
+        }
         const active = (rendered || []).map(s => safe.get(s)).filter(Boolean);
         const svg = active[0] || picture(code);
         if (!svg) return fail();

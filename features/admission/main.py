@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from shared.redaction import scrub
-from features.fullblood.domain import DRAWINGS, DRAWING_TIMEOUT
+from features.fullblood.domain import DRAWINGS, DRAWING_TIMEOUT, V2_DRAWING_OUTPUT
 from features.admission.evidence import (cache_usage, empty_cache_metrics as _empty_cache_metrics,
                                          merge_cache_usage, normal_text_finish,
                                          previous_response_identity, response_identity, response_output)
@@ -199,7 +199,16 @@ def questions_for(injection_probe: bool = False, drawing_probe: bool = False) ->
 
 
 def configured_questions(configuration):
-    return questions_for(configuration.get("injection_probe", False), configuration.get("drawing_probe", False))
+    questions = questions_for(configuration.get("injection_probe", False), configuration.get("drawing_probe", False))
+    frozen = configuration.get("request_contract")
+    if frozen and configuration.get("drawing_probe"):
+        # Only the previously shipped pair may use the old cap. The queue still verifies the entire
+        # reconstructed request fingerprint (including prompts, wire bodies, timing and headers).
+        previous = [dict(q, max_tokens=V2_DRAWING_OUTPUT) if q["difficulty"] == "drawing" else q
+                    for q in questions]
+        if frozen.get("questions") == previous:
+            return previous
+    return questions
 
 
 def select_question_variant(question: dict[str, Any], seed: str) -> dict[str, Any]:
@@ -1355,12 +1364,14 @@ def _exception_category(exc: Exception, had_output: bool) -> str:
     return "transport_error"
 
 
-def _request_metrics(config: EndpointConfig, payload: dict[str, Any]) -> dict[str, Any]:
+def _request_metrics(config: EndpointConfig, payload: dict[str, Any], *, drawing: bool = False) -> dict[str, Any]:
     if config.protocol == "responses":
         return {"request_protocol": config.protocol, "max_output_tokens": payload["max_output_tokens"],
                 "reasoning_effort": payload.get("reasoning", {}).get("effort")}
     if config.protocol == "gemini":
         return {"request_protocol": config.protocol, "max_output_tokens": payload["generationConfig"]["maxOutputTokens"]}
+    if drawing:
+        return {"max_output_tokens": payload["max_tokens"]}
     return {}
 
 
@@ -1394,7 +1405,7 @@ async def measure_side(
         await queue.put({"type": "side_finished", "question_id": question["id"], "side": side,
                          "ok": False, "status": "error", "transport_completed": False, "protocol_completed": False,
                          "request_started_ms": started_ms,
-                         **_request_metrics(config, build_payload(config, question)),
+                         **_request_metrics(config, build_payload(config, question), drawing=drawing),
                          **evidence,
                          **_empty_cache_metrics(),
                          "error_category": "total_timeout", "error": f"{protocol_label} 请求超过总时限。"})
@@ -1443,7 +1454,7 @@ async def _measure_side(
     payload = build_payload(config, question)
     gemini_chat = config.protocol == "openai" and is_gemini_model(config.model)
     gemini_native = config.protocol == "gemini"
-    request_metrics = _request_metrics(config, payload)
+    request_metrics = _request_metrics(config, payload, drawing=question.get("difficulty") == "drawing")
     if before_send is not None:
         await before_send(side)
     try:
@@ -1669,7 +1680,7 @@ async def _measure_side(
             speed_invalid_reason = "有效输出时长不足"
 
         normalized_finish_reason = finish_reason.lower()
-        truncated_reasons = {"length", "max_tokens", "max_output_tokens", "incomplete"}
+        truncated_reasons = {"length", "max_tokens", "max_output_tokens"}
         chat_response = bool({"chat_delta", "chat_message"} & response_formats)
         if protocol_error:
             ok, status, error = False, protocol_error, ""
@@ -1681,7 +1692,7 @@ async def _measure_side(
             ok = False
             status = "truncated"
             error = "达到上游输出上限，回答可能不完整。"
-        elif config.protocol == "responses" and response_status == "incomplete":
+        elif (config.protocol == "responses" and response_status == "incomplete") or normalized_finish_reason == "incomplete":
             ok, status, error = False, "incomplete_response", "上游标记回答未完成。"
         elif config.protocol == "responses" and not answer.strip():
             ok, status, error = False, "empty", "上游未返回答案正文。"

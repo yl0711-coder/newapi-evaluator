@@ -37,8 +37,20 @@ def _window(row):
     return domain.RECHECK_WINDOW if row["trace"] else domain.LEGACY_RECHECK_WINDOW
 
 
-def _contract(model, protocol):
-    return domain.fingerprint([domain.contract(), modeltrace.profile(model, protocol)])
+def _contract(model, protocol, *, previous=False):
+    return domain.fingerprint([domain.contract(previous=previous), modeltrace.profile(model, protocol)])
+
+
+def _drawing_limit(row):
+    if not row["trace"]:
+        if row["contract"] == domain.fingerprint(domain.contract(legacy=True)):
+            return domain.V2_DRAWING_OUTPUT
+    else:
+        if row["contract"] == _contract(row["model"], row["protocol"]):
+            return domain.DRAWING_OUTPUT
+        if row["contract"] == _contract(row["model"], row["protocol"], previous=True):
+            return domain.V2_DRAWING_OUTPUT
+    raise Conflict("请求合同已变化")
 
 
 @asynccontextmanager
@@ -272,10 +284,7 @@ class Rechecks:
         return {"review": verdict}
 
     def _channel(self, row):
-        current = (_contract(row["model"], row["protocol"]) if row["trace"]
-                   else domain.fingerprint(domain.contract(legacy=True)))
-        if current != row["contract"]:
-            raise Conflict("请求合同已变化")
+        _drawing_limit(row)
         if row["registry_id"]:
             channel = self.registry.resolve(row["registry_id"])
             if not hmac.compare_digest(self.registry.connection_fingerprint(channel), row["connection"]):
@@ -317,6 +326,7 @@ class Rechecks:
                         state = "expired"
                         break
                     channel = self._channel(row)
+                    question = dict(question, max_tokens=_drawing_limit(row))
                     started = time.monotonic()
                     try:
                         status, answer = await asyncio.wait_for(

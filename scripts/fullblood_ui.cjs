@@ -80,7 +80,8 @@ async function animation(figure,name) {
   assert.ok(ready);
   browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHANNEL?{channel:process.env.PLAYWRIGHT_CHANNEL}:{}),
     args:['--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']});
-  page=await browser.newPage({viewport:{width:1440,height:1000},locale:'zh-CN',timezoneId:'Asia/Shanghai'});
+  const context=await browser.newContext({viewport:{width:1440,height:1000},locale:'zh-CN',timezoneId:'Asia/Shanghai'});
+  page=await context.newPage();
   page.setDefaultTimeout(9000);
   page.on('pageerror',e=>errors.push(e.name));
   await page.context().route('**/*',async route=>{
@@ -116,6 +117,7 @@ async function animation(figure,name) {
   await $('#preview').click();
   await $('#confirmation').waitFor();
   assert((await $('#plan-review').innerText()).includes('576'));
+  assert.match(await $('#plan-review').innerText(), /32768.*8192.*3,538,944/);
   assert(await $('#enable').isDisabled());
   assert.equal((await state()).mockRequests,0);
   await $('#enable').scrollIntoViewIfNeeded();
@@ -161,6 +163,26 @@ async function animation(figure,name) {
   await animation(first.locator('.drawing-preview'),'script-thumb');
   await first.locator('.open-art').click();
   await animation($('#detail .drawing-preview'),'script-detail');
+  const checkPage = async (button) => {
+    await button.click();
+    const frame = page.frameLocator('.drawing-page');
+    await frame.locator('main img').waitFor();
+    assert.equal(await $('.drawing-page').getAttribute('sandbox'),'');
+    assert.equal(await frame.locator('header').innerText(),'合成飞行展');
+    assert.equal(await frame.locator('main').evaluate(e => getComputedStyle(e).backgroundColor),'rgb(238, 247, 243)');
+    assert(await frame.locator('main img').evaluate(async img=>{
+      await img.decode();
+      return img.naturalWidth===480 && decodeURIComponent(img.src).includes('id="craft"');
+    }));
+    assert.equal(await frame.locator('script,iframe,svg').count(),0);
+    assert(await frame.locator('button').isDisabled());
+    if (phase==='script-animation') {
+      await $('.drawing-zoom').screenshot({path:path.join(data,'html-preview.png')});
+    }
+    await page.keyboard.press('Escape');
+    await $('.drawing-page').waitFor({state:'detached'});
+  };
+  await checkPage($('#detail .view-page'));
   await $('#detail .enlarge').click();
   await animation($('.drawing-zoom .drawing-preview'),'script-zoom');
   await screenshot('random-zoom');
@@ -244,6 +266,76 @@ async function animation(figure,name) {
   assert(await page.evaluate(()=>!window.bad && !document.querySelector('#hostile svg') &&
     !/onload|<script|<image|<iframe|outside\.invalid/i.test(decodeURIComponent(document.querySelector('#hostile img').src))));
   assert.equal(requestsBlocked,0);
+  phase='page-isolation';
+  await page.evaluate(base=>{
+    const create = (id,source,status={})=>{
+      const host=document.createElement('div');
+      host.id=id; document.body.prepend(host); DrawingPreview.mount(host,source,id,status);
+    };
+    const badge='<header><svg viewBox="0 0 30 30"><circle r="9"/></svg></header>';
+    const scene='<main><svg viewBox="0 0 720 450"><g id="scene"></g></svg></main>';
+    const partial=badge+scene+'<script>document.getElementById("scene").innerHTML="';
+    create('partial-art',partial,{status:'truncated',max_output_tokens:8192});
+    create('empty-scene',partial);
+    create('canvas-only',badge+'<main><canvas width="800" height="600"></canvas></main>');
+    create('local-cut',badge+scene,{status:'completed',content_truncated:true});
+    create('late-scene',badge+scene+'<script>requestAnimationFrame(()=>{document.getElementById("scene").innerHTML='+
+      '\'<circle cx="40" cy="40" r="20"/>\'})</script>');
+    create('page-only','<html><head><meta http-equiv="refresh" content="0;url='+base+'/fixture/blocked">'+
+      '<style>@import "'+base+'/fixture/blocked"; p{color:#304050;background:url(https://outside.invalid/l)}</style></head>'+
+      '<body onload="parent.bad=1"><p>隔离布局</p><iframe src="'+base+'/fixture/blocked"></iframe>'+
+      '<a href="'+base+'/fixture/blocked" target="_top">禁止跳转</a><form action="/fixture/blocked"><input></form>'+
+      '<img src="'+base+'/fixture/blocked"><button onclick="top.bad=1">按钮</button>'+
+      '<script>try {parent.bad=1}catch{};throw Error("unsupported")</script></body></html>');
+    create('static-art',badge+'<main><svg viewBox="0 0 320 180"><rect width="320" height="180"/></svg></main>'+
+      '<button><svg width="640" height="640"><circle r="1"/></svg></button>',{raw_response_truncated:true});
+  },base);
+  await $('#static-art').scrollIntoViewIfNeeded();
+  await $('#static-art [data-motion=static]').waitFor();
+  assert(await $('#static-art img').evaluate(i=>decodeURIComponent(i.src).includes('0 0 320 180')));
+  assert.equal(await $('#static-art .drawing-warning').count(),0);
+  await $('#late-scene').scrollIntoViewIfNeeded();
+  await $('#late-scene [data-motion=static]').waitFor();
+  await $('#late-scene .view-page').click();
+  await page.frameLocator('.drawing-page').locator('main img').waitFor();
+  await byText('关闭预览').click();
+  await $('#local-cut').scrollIntoViewIfNeeded();
+  await $('#local-cut [data-motion=incomplete]').waitFor();
+  const localMessage=await $('#local-cut .drawing-warning').innerText();
+  assert.match(localMessage,/本地保存上限/);
+  assert.doesNotMatch(localMessage,/输出截断/);
+  assert(await $('#local-cut img').isHidden());
+  await $('#canvas-only').scrollIntoViewIfNeeded();
+  await $('#canvas-only [data-motion=unknown]').waitFor();
+  assert(await $('#canvas-only img').isHidden());
+  await $('#empty-scene').scrollIntoViewIfNeeded();
+  await $('#empty-scene [data-motion=unknown]').waitFor();
+  assert(await $('#empty-scene img').isHidden());
+  await $('#partial-art').scrollIntoViewIfNeeded();
+  await $('#partial-art [data-motion=incomplete]').waitFor();
+  assert.match(await $('#partial-art .drawing-warning').innerText(),/输出截断，画作未完成.*8192/);
+  assert(await $('#partial-art img').isHidden());
+  assert(await $('#partial-art .enlarge').isHidden());
+  await $('#partial-art .view-page').click();
+  await page.frameLocator('.drawing-page').locator('header img').waitFor();
+  assert.match(await $('.drawing-zoom .hint').innerText(), /截断/);
+  await byText('关闭预览').click();
+  await $('#page-only').scrollIntoViewIfNeeded();
+  await $('#page-only .view-page').click();
+  const isolated=page.frameLocator('.drawing-page');
+  await isolated.getByText('隔离布局').waitFor();
+  assert.equal(await isolated.locator('p').evaluate(e=>getComputedStyle(e).color),'rgb(48, 64, 80)');
+  assert.equal(await isolated.locator('script,iframe,input,form,img,[href],[src],[onclick],meta[http-equiv=refresh]').count(),0);
+  assert.equal(await $('.drawing-page').getAttribute('sandbox'),'');
+  await isolated.locator('a').click();
+  for (const width of [390,900,1440]) {
+    await resize(width);
+    assert(await $('.drawing-page').evaluate(e=>e.getBoundingClientRect().right <= innerWidth));
+  }
+  assert(!await page.evaluate(()=>window.bad));
+  assert.equal(requestsBlocked,0);
+  await byText('关闭预览').click();
+  await $('.drawing-page').waitFor({state:'detached'});
   phase='css-animation';
   await page.evaluate(()=>{
     const host=document.createElement('div');
@@ -265,6 +357,7 @@ async function animation(figure,name) {
   await $('#reference-id').selectOption('2');await $('#rounds').selectOption('1');
   await $('#drawing-probe').check();await $('#offer-recheck').check();
   assert((await $('#drawing-budget').innerText()).includes('增加 4 次请求'));
+  assert((await $('#drawing-budget').innerText()).includes('32768'));
   await screenshot('admission-options');
   const created=page.waitForResponse(r=>r.url().endsWith('/admission/api/jobs') && r.request().method()==='POST');
   await $('#start').click();
@@ -275,7 +368,7 @@ async function animation(figure,name) {
   assert.equal((await state()).mockRequests,28);
   assert.equal(await $('#pair-summary tr').count(),8);
   assert(await $('#schedule-recheck').isDisabled());
-  assert.match(await $('#recheck-cost').innerText(),/常规 5 次请求，最多 11 次、34816/);
+  assert.match(await $('#recheck-cost').innerText(),/常规 5 次请求，最多 11 次、83968/);
   assert.match(await $('#recheck-trace').innerText(),/ModelTrace v6/);
   await screenshot('recheck-offer');
   await $('#recheck-accept').check();await $('#schedule-recheck').click();
@@ -283,6 +376,8 @@ async function animation(figure,name) {
   phase='admission-art';
   const art=$('#results .drawing-preview');
   assert.equal(await art.count(),4);
+  await art.nth(2).scrollIntoViewIfNeeded();
+  await checkPage(art.nth(2).locator('.view-page'));
   await animation(art.first(),'admission-static-track');
   await art.first().locator('.enlarge').click();
   await $('.drawing-zoom').waitFor();
@@ -317,6 +412,33 @@ async function animation(figure,name) {
   const history=await request('/admission/api/reports/'+json.id);
   assert.equal(history.run_id,json.run_id);
   assert.equal(history.questions.length,8);
+  phase='historical-incomplete';
+  const previousPage=await context.newPage();
+  previousPage.setDefaultTimeout(9000);
+  previousPage.on('pageerror',e=>errors.push(e.name));
+  try {
+    await previousPage.route('**/admission/api/reports/'+json.id, route=>{
+      const archived=structuredClone(history);
+      const row=archived.measurements.find(v=>v.question_id==='drawing-random' && v.side==='candidate');
+      Object.assign(row,{ok:false,status:'truncated',response_status:'incomplete',finish_reason:'max_output_tokens',
+        output_tokens:8192,max_output_tokens:8192});
+      const answer=archived.responses.find(v=>v.question_id===row.question_id && v.side===row.side);
+      answer.content=answer.content.slice(0,answer.content.indexOf('function fly')+7);
+      return route.fulfill({json:archived});
+    });
+    await previousPage.goto(base+'/admission/?report='+json.id);
+    const notice=previousPage.locator('#results .drawing-warning');
+    await notice.scrollIntoViewIfNeeded({timeout:7000});
+    assert.equal(await notice.count(),1);
+    assert.match(await notice.innerText(),/输出截断，画作未完成.*8192/);
+    const card=notice.locator('..');
+    await card.locator('img[hidden]').waitFor({state:'attached',timeout:4000});
+    assert.equal(await card.locator('img').getAttribute('src'),null);
+    await card.screenshot({path:path.join(data,'partial-preview.png')});
+    await card.locator('.view-page').click();
+    await previousPage.frameLocator('.drawing-page').locator('main img').waitFor({timeout:4000});
+    assert.equal((await state()).mockRequests,28);
+  } finally { await previousPage.close(); }
   phase='task-bound-offer';
   const task=(await (await created).json()).id;
   assert(Number.isSafeInteger(task));

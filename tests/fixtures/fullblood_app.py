@@ -79,7 +79,9 @@ PELICAN = SKY + WHEEL.replace("XPOS","150") + WHEEL.replace("XPOS","313") + """
 <path d="M278 56 L377 69" fill="none"/><circle cx="270" cy="43" r="5" fill="#203845"/></g>
 <path d="M215 133 L254 174 L247 215 L266 222" fill="none" stroke="#ff963c" stroke-width="11"/>
 <path d="M93 141H62M120 160H68" stroke="#fff" stroke-width="5"/></g></svg>"""
-RANDOM = """<html><body><svg xmlns="http://www.w3.org/2000/svg" width="480" height="288" viewBox="0 0 480 288">
+RANDOM = """<html><head><style>main {background:#eef7f3;padding:12px} header{color:#245548}</style></head>
+<body><header><svg width="28" height="28" viewBox="0 0 1200 1200"><circle r="500"/></svg>合成飞行展</header>
+<main><svg xmlns="http://www.w3.org/2000/svg" width="480" height="288" viewBox="0 0 480 288">
 <rect width="480" height="288" fill="#213055"/><circle cx="393" cy="65" r="34" fill="#ffda84"/>
 <path d="M34 55h6m41 61h9m13 108h12m272 11h14M287 31h5" stroke="white" stroke-width="6" stroke-linecap="round"/>
 <g id="craft"><path d="M172 149 52 177 159 196" fill="#ffa942"/><path d="M184 149 98 168 173 185" fill="#fff2af"/>
@@ -91,7 +93,8 @@ RANDOM = """<html><body><svg xmlns="http://www.w3.org/2000/svg" width="480" heig
 <circle cx="244" cy="78" r="30"/><ellipse cx="264" cy="85" rx="24" ry="15" fill="#ffe0ad"/>
 <path d="M229 55Q197 28 200 88 Q208 110 229 55" fill="#915248"/><path d="M223 98 Q250 108 262 119" stroke-width="9"/>
 <circle cx="254" cy="69" r="4" fill="#1c293a"/><ellipse cx="284" cy="80" rx="7" ry="5" fill="#202b39"/></g></g>
-</svg><script>const craft=document.getElementById('craft');
+</svg></main><button><svg viewBox="0 0 24 24"><rect width="20" height="20"/></svg>重置</button>
+<script>const craft=document.getElementById('craft');
 function fly(t){craft.setAttribute('transform','translate('+20*Math.sin(t/340)+' '+20*Math.cos(t/250)+')');
 requestAnimationFrame(fly)} fly(0);</script></body></html>"""
 CANDY = "合成演示。这里刻意保留一段不能证明最少性的论证，供人工核验。\n答案：21"
@@ -103,13 +106,14 @@ async def model(endpoint: str, request: Request):
     body = await request.json()
     if endpoint == "responses":
         prompt = body["input"][0]["content"][0]["text"]
-        assert body["stream"] is False and body["store"] is False and body["max_output_tokens"] == 8192
+        assert body["stream"] is False and body["store"] is False
+        assert body["max_output_tokens"] == (8192 if prompt == domain.CANDY else 32768)
     else:
         assert endpoint == "chat/completions"
         prompt = body["messages"][-1]["content"]
     question = {domain.PELICAN:"pelican",domain.RANDOM:"random",domain.CANDY:"candy"}.get(prompt,"other")
     if question in {"pelican","random"} and endpoint != "responses":
-        assert len(body["messages"]) == 1 and body["max_tokens"] == 8192
+        assert len(body["messages"]) == 1 and body["max_tokens"] == 32768
     if not body["stream"] and body.get("max_tokens") == 2048:
         assert body["model"] == "gpt-6.2-sol" and len(body["messages"]) == 1 and "355" in prompt
         question = "trace"

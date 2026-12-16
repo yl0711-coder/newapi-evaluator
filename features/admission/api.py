@@ -82,6 +82,7 @@ class ReportResponseInput(BaseModel):
     question_id: str = Field(min_length=1, max_length=80)
     side: Literal["candidate", "reference"]
     content: str = Field(default="", max_length=200_000)
+    content_truncated: bool = False
     reasoning: str = Field(default="", max_length=200_000)
     raw_response: str = Field(default="", max_length=engine.RAW_RESPONSE_MAX_BYTES)
     raw_response_truncated: bool = False

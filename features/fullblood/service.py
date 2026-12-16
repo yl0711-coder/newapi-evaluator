@@ -54,13 +54,22 @@ class FullBlood:
             raise RegistryError("请选择已登记的模型")
         return resolve_registry_target(self.registry, channel_id, model, binding[0], conn=conn)
 
-    def _binding(self, channel_id, model, conn):
+    def _binding(self, channel_id, model, conn, *, frozen=None):
         target = self._resolve(channel_id, model, conn)
         channel = target.channel
         name = display(channel["name"], [channel["api_key"]]) or f"渠道 #{channel_id}"
-        identity = domain.fingerprint([target.snapshot, channel["status"], domain.contract()])
+        def identity_for(contract):
+            return domain.fingerprint([target.snapshot, channel["status"], contract])
+        contract = domain.contract()
+        identity = identity_for(contract)
+        if frozen is not None and identity != frozen:
+            contract = domain.contract(previous=True)
+            identity = identity_for(contract)
+            if identity != frozen:
+                raise RegistryError("原连接或模型条件已变化")
         return {"channel_id": channel_id, "model": model, "wire_model": channel["model"],
                 "name": name, "identity": identity, "protocol": channel["protocol"],
+                "drawing_max_output_tokens": contract["max_output_tokens"],
                 "target_key": domain.fingerprint([target.snapshot["connection_fingerprint"], channel["model"]])}, channel
 
     def metadata(self):
@@ -96,7 +105,7 @@ class FullBlood:
                     continue
                 aliases[active["target_key"]].add(owner)
                 try:
-                    channel = self._current(active, conn)
+                    _, channel = self._current(active, conn)
                 except (KeyError, RegistryError):
                     continue  # Its frozen identity cannot receive a permit.
                 aliases[transport.wire_key(self.registry, channel)].add(owner)
@@ -126,6 +135,8 @@ class FullBlood:
                 self.store.enable(plans, now)
             base = len(plans) * len(domain.QUESTIONS)
             return {"fingerprint": digest, "next_due": domain.next_slot(now), "first_requests": base,
+                    "output_limit_per_target_per_day": domain.contract()["output_limit_per_day"],
+                    "candy_max_output_tokens": domain.CANDY_OUTPUT,
                     "drawing_timeout_seconds": domain.DRAWING_TIMEOUT, "timeout_seconds": domain.TIMEOUT,
                     "max_requests": base, "additional_per_day": added * len(domain.QUESTIONS) * 48,
                     "total_per_day": (enabled + added) * len(domain.QUESTIONS) * 48,
@@ -133,16 +144,15 @@ class FullBlood:
                                 for p in plans]}
 
     def _current(self, target, conn):
-        binding, channel = self._binding(target["channel_id"], target["model"], conn)
-        if binding["identity"] != target["identity"]:
-            raise RegistryError("原连接或模型条件已变化")
-        return channel
+        if not target["identity"]:
+            raise RegistryError("缺少原请求合同")
+        return self._binding(target["channel_id"], target["model"], conn, frozen=target["identity"])
 
     def _permit(self, row):
         # Use the same lock order as configuration. Pause/rebind invalidates all older permits.
         with self.registry.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            channel = self._current(row["target"], conn)
+            _, channel = self._current(row["target"], conn)
             if not self.store.permit(row["sample_id"], self.clock(), transport.wire_key(self.registry, channel)):
                 raise NotSent()
 
@@ -162,10 +172,13 @@ class FullBlood:
                 if self.clock() >= deadline:
                     raise NotSent()
                 with self.registry.connect() as conn:
-                    channel = self._current(row["target"], conn)
-                timeout = min(domain.timeout_seconds(row["question"]), deadline - self.clock())
+                    binding, channel = self._current(row["target"], conn)
+                question = row["question"]
+                if question["difficulty"] == "drawing":
+                    question = dict(question, max_tokens=binding["drawing_max_output_tokens"])
+                timeout = min(domain.timeout_seconds(question), deadline - self.clock())
                 state, answer = await asyncio.wait_for(
-                    self.sender(channel, row["question"], before_send), timeout)
+                    self.sender(channel, question, before_send), timeout)
             except NotSent:
                 reason = "deadline" if self.clock() >= deadline else "paused"
                 return self.store.save(sample, "skipped", reason, self.clock())

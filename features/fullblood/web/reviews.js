@@ -8,7 +8,7 @@
   const labels = {
     match:'行为相符',mismatch:'指纹偏离，已停图',unsupported:'未收录，无法判定',sampling:'采样中',inconclusive:'无法判定',
     not_sent:'未发送',invalid_sample:'样本格式或数量不符', valid:'有效', low_confidence:'未达到严格判据',scoring_error:'评分不可用',
-    insufficient_samples:'独立样本不足',deadline:'超出采样窗口',refused:'拒答',incomplete:'未正常结束',
+    insufficient_samples:'独立样本不足',deadline:'超出采样窗口',refused:'拒答',incomplete:'未正常结束',truncated:'输出截断',
     empty_response:'空回复',invalid_response:'格式异常',egress_denied:'出站策略拒绝',unsupported_encoding:'不支持的编码',
     response_too_large:'响应过大',upstream_error:'上游错误',unexpected_output:'存在非预期输出',interrupted:'请求中断',
     scheduled:'已预约', waiting_credentials:'待补原 Key', running:'进行中', queued:'排队中', generated:'已生成，待核画质',
@@ -194,7 +194,7 @@
         if (part.answer) {
           const host = el('div');
           article.append(host);
-          DrawingPreview.mount(host,part.answer,id+part.id);
+          DrawingPreview.mount(host,part.answer,id+part.id,part);
         }
         for (const [title,text] of [['原题',part.prompt],['模型原始回答',part.answer || '未收到可见回答']]) {
           const details = el('details');

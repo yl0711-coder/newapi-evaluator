@@ -91,7 +91,7 @@ class FollowupFixture:
     def upstream(self, request):
         value = json.loads(request.content)
         self.sent.append(value)
-        answer = ART if value["max_tokens"] == 8192 else "synthetic"
+        answer = ART if value["max_tokens"] == 32768 else "synthetic"
         def frame(part):
             return "data: "+json.dumps(part)+"\n\n"
         body = frame({"choices":[{"delta":{"content":answer}}]}) + frame(
