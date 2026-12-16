@@ -5,7 +5,7 @@ import json
 from . import main as engine
 
 
-def snapshot(configuration, *, token_enabled):
+def snapshot(configuration, *, token_enabled, previous_drawings=False):
     batch = configuration.get("batch")
     single = batch and batch["single_side"]
     sides = (single,) if single else ("candidate", "reference")
@@ -14,7 +14,7 @@ def snapshot(configuration, *, token_enabled):
         model=configuration[side]["model"], protocol=configuration[side]["protocol"],
         api_key="contract-placeholder") for side in sides}
     requests = []
-    questions = engine.configured_questions(configuration)
+    questions = engine.configured_questions(configuration, previous_drawings=previous_drawings)
     for number in range(1, configuration["rounds"] + 1):
         for question in questions:
             selected = engine.select_question_variant(question, f"{seed}:{number}")

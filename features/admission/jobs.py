@@ -202,13 +202,18 @@ class AdmissionManager:
                 configuration["token_reference"] = self._binding_configuration(binding)
             except (KeyError, RegistryError, ValueError):
                 configuration["token_reference"] = None
-        configuration["request_contract"] = request_contract.snapshot(configuration, token_enabled=self.token_check is not None)
+
+        # Both a new submission from an old tab and a retry of an old reservation carry no
+        # explicit cap. Freeze the same v2 contract in both cases, before computing identity.
+        configuration["request_contract"] = request_contract.snapshot(
+            configuration, token_enabled=self.token_check is not None,
+            previous_drawings=body.drawing_probe and body.drawing_max_output_tokens is None)
         configuration["request_contract_fingerprint"] = request_contract.fingerprint(configuration["request_contract"])
         identity_configuration = {**configuration,
             **{side: {key: value for key, value in configuration[side].items() if key != "name"}
                for side in ("candidate", "reference")}}
         digest = hashlib.sha256(json.dumps(identity_configuration, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        questions = engine.configured_questions(configuration)
+        questions = configuration["request_contract"]["questions"]
         budget = self.budget_seconds or min(86400, 300 * (len(questions) * body.rounds + 2))
         task = self.store.queue.enqueue(storage.BATCH_TYPE if batch else storage.JOB_TYPE, {"run_id": run_id, "configuration_digest": digest},
                                         idempotency_key="admission:" + identity, budget_seconds=budget)

@@ -316,7 +316,10 @@
     try {
       const result = await api('preview',params);
       if (version !== configVersion) return;
-      plan = {...params, fingerprint:result.fingerprint};
+      const cap = result.targets[0]?.drawing_max_output_tokens;
+      if (!Number.isSafeInteger(cap) || cap < 1 || result.targets.some(t => t.drawing_max_output_tokens !== cap))
+        throw new Error('绘图预算不一致，请刷新页面后重新预览。');
+      plan = {...params, fingerprint:result.fingerprint, drawing_max_output_tokens:cap};
       const review = $('plan-review');
       const list = el('ul');
       for (const t of result.targets) {
@@ -325,7 +328,7 @@
       }
       review.replaceChildren(el('strong','所选目标每轮 ' + result.first_requests + ' 次请求，不自动重试'),
         el('p','启用后每天增加 ' + result.additional_per_day + ' 次，所有已启用模型共 ' + result.total_per_day + ' 次。输入及输出均可能计费。'),
-        el('p','本次确认的组合每幅图最多 ' + result.targets[0].drawing_max_output_tokens +
+        el('p','本次确认的组合每幅图最多 ' + cap +
           ' 个输出 Token，糖果题最多 ' + result.candy_max_output_tokens + ' 个。每组合每天最多 ' +
           result.output_limit_per_target_per_day.toLocaleString('zh-CN') + ' 个输出 Token。'),
         el('p','每幅图最长 ' + result.drawing_timeout_seconds + ' 秒，糖果题最长 ' +

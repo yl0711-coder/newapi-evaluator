@@ -85,7 +85,8 @@ class FollowupFixture:
             "groups":[{"uid":GROUP,"group":"A","provider":"mock","multiplier":0.8},
                       {"uid":"2"*32,"group":"B","provider":"mock","multiplier":1.0}],"confirm_register":True}
         self.submission = dict(base_url="https://fixture.invalid/v1", collection=COLLECTION, model="sample",
-            protocol="openai", confirm_live=True, offer_recheck=True, drawing_probe=True, rounds=1,
+            protocol="openai", confirm_live=True, offer_recheck=True, drawing_probe=True,
+            drawing_max_output_tokens=32768, rounds=1,
             idempotency_key="batchA", candidates=[dict(stock_id=GROUP,name="Eval-Test-A-0.8x",api_key=SECRET)])
 
     def upstream(self, request):
@@ -149,6 +150,17 @@ class FollowupFixture:
 
 
 class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_patrol_approval_requires_the_displayed_per_drawing_limit(self):
+        channel = self.registry.save(dict(base_url="https://patrol.invalid", api_key="synthetic-reference", name="Patrol"))
+        plan = dict(channel_ids=[channel["id"]], models=["gpt-6-astra"])
+        preview = (await self.client.post("preview", json=plan)).json()
+        self.assertEqual(preview["targets"][0]["drawing_max_output_tokens"], 32768)
+        enabled = dict(plan, confirm_live=True, fingerprint=preview["fingerprint"])
+        for changed in [{}, {"drawing_max_output_tokens":8192}, {"drawing_max_output_tokens":"32768"}]:
+            self.assertEqual((await self.client.post("enable", json={**enabled, **changed})).status_code, 422)
+        self.assertEqual((await self.client.post("enable", json=dict(enabled, drawing_max_output_tokens=32768))).status_code, 200)
+        self.assertFalse(self.probes)
+
     async def test_new_group_untested_then_admission_recheck_review_and_sync(self):
         await self.registered()
         self.assertEqual(len(self.s.ledger.rows(scope="untested")),2)
@@ -166,6 +178,11 @@ class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(offer["needs_credentials"])
         data = dict(fingerprint=offer["fingerprint"],confirm_live=True)
         url = f"admissions/{task}/recheck"
+        self.assertEqual(offer["drawing_max_output_tokens"],32768)
+        self.assertEqual((await self.client.post(url,json=data)).status_code,422)
+        self.assertEqual((await self.client.post(url,json=dict(data,drawing_max_output_tokens=8192))).status_code,422)
+        self.assertFalse(self.r.recent(2**63-1))
+        data["drawing_max_output_tokens"] = offer["drawing_max_output_tokens"]
         self.assertEqual((await self.client.post(url,json={**data,"confirm_live":False})).status_code,422)
         self.assertEqual((await self.client.post(url,json={**data,"fingerprint":"e"*64})).status_code,409)
         first, second = await asyncio.gather(*[self.client.post(url,json=data) for _ in range(2)])
@@ -200,7 +217,7 @@ class Followup(FollowupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_multiple_attempts_models_and_late_approval_do_not_regress_summary(self):
         first = await self.scheduled()
         await self.finish(first)
-        latest = await self.submitted(idempotency_key="batchB",drawing_probe=False)
+        latest = await self.submitted(idempotency_key="batchB",drawing_probe=False,drawing_max_output_tokens=None)
         self.r.review(first,"pass","工作台")
         self.assertEqual(self.s.ledger.rows(scope="tested")[0]["task_id"], latest)
         self.assertFalse(self.s.ledger.rows(scope="approved"))

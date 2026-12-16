@@ -79,8 +79,21 @@ PELICAN = SKY + WHEEL.replace("XPOS","150") + WHEEL.replace("XPOS","313") + """
 <path d="M278 56 L377 69" fill="none"/><circle cx="270" cy="43" r="5" fill="#203845"/></g>
 <path d="M215 133 L254 174 L247 215 L266 222" fill="none" stroke="#ff963c" stroke-width="11"/>
 <path d="M93 141H62M120 160H68" stroke="#fff" stroke-width="5"/></g></svg>"""
-RANDOM = """<html><head><style>main {background:#eef7f3;padding:12px} header{color:#245548}</style></head>
-<body><header><svg width="28" height="28" viewBox="0 0 1200 1200"><circle r="500"/></svg>合成飞行展</header>
+RANDOM = """<html><head><style>
+body{margin:0;padding:clamp(12px,3vw,36px);color:#173d39;background:#f5f9f8;font:16px system-ui}
+header,main,footer{max-width:920px;margin:auto;box-sizing:border-box}
+header,footer{display:flex;align-items:center;gap:12px}
+header{font-size:22px;font-weight:650;margin-bottom:18px}
+header svg{width:30px;height:30px}
+main{background:#eef7f3;padding:12px;border:1px solid #c7e2d9;border-radius:20px}
+main svg{display:block;width:100%;height:auto;border-radius:12px}
+footer{margin-top:16px;justify-content:space-between;color:#496b61}
+button{border:1px solid #b5ccc4;padding:7px 14px;border-radius:18px;background:white;
+color:#4a675f;display:inline-flex;align-items:center;gap:6px}
+button svg{width:16px;height:16px}
+</style></head>
+<body><header><svg viewBox="0 0 1200 1200"><circle cx="600" cy="600" r="600" fill="#265d54"/>
+<path d="M230 660L970 250L680 950L550 680Z" fill="#fff8dc"/></svg>合成飞行展</header>
 <main><svg xmlns="http://www.w3.org/2000/svg" width="480" height="288" viewBox="0 0 480 288">
 <rect width="480" height="288" fill="#213055"/><circle cx="393" cy="65" r="34" fill="#ffda84"/>
 <path d="M34 55h6m41 61h9m13 108h12m272 11h14M287 31h5" stroke="white" stroke-width="6" stroke-linecap="round"/>
@@ -93,7 +106,8 @@ RANDOM = """<html><head><style>main {background:#eef7f3;padding:12px} header{col
 <circle cx="244" cy="78" r="30"/><ellipse cx="264" cy="85" rx="24" ry="15" fill="#ffe0ad"/>
 <path d="M229 55Q197 28 200 88 Q208 110 229 55" fill="#915248"/><path d="M223 98 Q250 108 262 119" stroke-width="9"/>
 <circle cx="254" cy="69" r="4" fill="#1c293a"/><ellipse cx="284" cy="80" rx="7" ry="5" fill="#202b39"/></g></g>
-</svg></main><button><svg viewBox="0 0 24 24"><rect width="20" height="20"/></svg>重置</button>
+</svg></main><footer><span>夜航 · 小狗骑火箭</span><button><svg viewBox="0 0 24 24">
+<path d="M4 11A8 8 0 1 1 6 18M4 4V11H11" fill="none" stroke="#4a675f" stroke-width="2"/></svg>重置</button></footer>
 <script>const craft=document.getElementById('craft');
 function fly(t){craft.setAttribute('transform','translate('+20*Math.sin(t/340)+' '+20*Math.cos(t/250)+')');
 requestAnimationFrame(fly)} fly(0);</script></body></html>"""

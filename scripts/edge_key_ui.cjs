@@ -61,7 +61,7 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
         const task=Number(url.pathname.split('/').at(-2));
         tracking.push({op,body,task});
         if(op==='groups')return route.fulfill({json:{registered:body.groups.length,configured:true}});
-        if(op==='offer')return route.fulfill({json:{task_id:task,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:83968,trace_requests:3}});
+        if(op==='offer')return route.fulfill({json:{task_id:task,delivery:'app',fingerprint:'f'.repeat(64),requests:5,max_requests:11,max_output_limit:83968,trace_requests:3,drawing_max_output_tokens:32768}});
         if(op==='recheck'){
           if(phase==='frozen-choice' && task===101 && firstAttempt){
             firstAttempt=false;
@@ -76,7 +76,9 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
       }
       if(url.hostname==='eval.invalid' && url.pathname.startsWith('/api/ai/v1/')){
         const action=url.pathname.slice('/api/ai/v1/'.length);
-        if(action==='openapi.json' && req.method()==='GET')return route.fulfill({json:{paths:supported?
+        if(action==='openapi.json' && req.method()==='GET')return route.fulfill({json:{
+          components:phase==='old-backend'?{}:{schemas:{TemporaryBatch:{properties:{drawing_max_output_tokens:{}}}}},
+          paths:supported?
           {'/admission/temporary':{post:{operationId:'startTemporaryAdmission'}}}:{}}});
         if(action==='catalog' && req.method()==='GET')return route.fulfill({json:{
           channels:[{id:15,name:'Reference'}],models:[{model:'sample'}]}});
@@ -331,17 +333,25 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
     await panel.locator('#drawing').check();
     await panel.locator('#followup').check();
     assert.match(await panel.locator('#estimate').innerText(),/16 次请求，含绘图 4 次/);
+    phase='old-backend';
+    const beforeOld=batches.length;
+    await panel.locator('#live').check(); await panel.locator('#test').click();
+    await panel.getByText(/更新 Eval 后端后再使用绘图专项.*尚未发送 Key/).waitFor();
+    assert.equal(batches.length,beforeOld);
+    phase='new-tracked';
     await panel.locator('#live').check(); await panel.locator('#test').click();
     await panel.locator('#follow-list input:enabled').waitFor();
     assert.equal(batches.at(-1).candidates.length,1);
     assert.equal(batches.at(-1).collection,inventory.collection);
     assert.equal(batches.at(-1).candidates[0].stock_id,inventory.groups[0].uid);
     assert(batches.at(-1).drawing_probe && batches.at(-1).offer_recheck);
+    assert.equal(batches.at(-1).drawing_max_output_tokens,32768);
     assert(await panel.locator('#follow-confirm').isDisabled());
     await panel.locator('#follow-list input').first().check();
     assert.match(await panel.locator('#follow-count').innerText(),/常规 5 次请求，最多 11 次、83968/);
     await panel.locator('#follow-confirm').click();
     await panel.getByText('复测 #17').waitFor();
+    assert.equal(tracking.find(x=>x.op==='recheck').body.drawing_max_output_tokens,32768);
     phase='frozen-choice';
     holdChoice=new Promise(resolve=>{releaseChoice=resolve});
     for(const box of await panel.locator('#targets input').all())await box.check();
@@ -375,6 +385,6 @@ let phase='launch',mockRequests=0,broken=false,reads=0;
     for(const secret of (await site.evaluate(()=>actions.created.map(t=>t.key))))assert(!JSON.stringify(tracking).includes(secret));
     assert.equal(writes.length,8);
     await evalPage.close();
-    console.log(JSON.stringify({status:'passed',checks:75,mockRequests,real_upstream_tested:false}));
+    console.log(JSON.stringify({status:'passed',checks:78,mockRequests,real_upstream_tested:false}));
   }finally{await browser.close()}
 })().catch(err=>{console.error(JSON.stringify({status:'failed',phase,error:err.name,line:err.stack?.match(/edge_key_ui.cjs:(\d+)/)?.[1]}));process.exitCode=1});

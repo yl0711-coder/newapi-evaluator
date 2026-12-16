@@ -303,7 +303,8 @@ function renderTechnicalEvidence() {
         const artwork = Workbench.node('div','','admission-artwork');
         block.append(artwork);
         DrawingPreview.mount(artwork, response.content, key + ':' + response.content,
-          {...measurement, content_truncated:response.content_truncated});
+          {...measurement, ok:measurement.ok === true && measurement.status === 'completed',
+            pending:!measurements.has(key) && report.status === 'running', content_truncated:response.content_truncated});
       } else if (response.content_truncated) {
         block.append(Workbench.node('p','最终回答超过本地保存上限，仅保留前 20 万字符。','notice'));
       }
@@ -481,6 +482,15 @@ async function pollQueue() {
 $('compare-form').addEventListener('submit',async event=>{
   event.preventDefault(); syncModelPolicy();
   const payload={candidate:{name:$('candidate-name').value.trim(),base_url:$('candidate-url').value.trim(),api_key:$('candidate-key').value.trim(),model:$('candidate-model').value.trim(),protocol:$('candidate-protocol').value},reference:{channel_id:Number($('reference-id').value),model:$('reference-model').value.trim(),protocol:$('reference-protocol').value},rounds:Number($('rounds').value),injection_probe:$('injection-probe')?.checked===true,drawing_probe:$('drawing-probe').checked,offer_recheck:$('offer-recheck').checked};
+  if (payload.drawing_probe) {
+    const drawings = metadata?.drawing_questions;
+    const cap = drawings?.[0]?.max_tokens;
+    if (drawings?.length !== 2 || !Number.isSafeInteger(cap) || cap < 1 || drawings.some(q => q.max_tokens !== cap)) {
+      $('error').textContent='绘图预算未就绪，请刷新后重新核对。';
+      return;
+    }
+    payload.drawing_max_output_tokens = cap;
+  }
   if(payload.candidate.model!==payload.reference.model){$('error').textContent='成对测试要求候选端与参照端使用相同的请求模型名。';return;}
   $('candidate-key').value=''; $('start').disabled=true; $('error').textContent='';
   $('run-status').textContent='正在创建准入任务。';

@@ -42,6 +42,7 @@ window.RecheckOffer = (() => {
       pending.delete(id); persist();
       if (offer.task_id !== id) throw new Error('复测任务编号不一致，请刷新。');
       if (offer.existing) return link(id, offer.existing);
+      if (offer.drawing_max_output_tokens !== 32768) throw new Error('复测预算已变化，请更新页面后再确认。');
       if (!automatic && (selected?.id !== id || !eligible(selected))) return;
       current = offer;
       $('recheck-target').textContent = '任务 #' + id + ' · ' + offer.model + ' · ' + offer.protocol +
@@ -84,6 +85,7 @@ window.RecheckOffer = (() => {
     busy = $('schedule-recheck').disabled = true;
     try {
       const item = await api(current.task_id,'recheck',{fingerprint:current.fingerprint,confirm_live:true,
+        drawing_max_output_tokens:current.drawing_max_output_tokens,
         confirm_local:current.delivery === 'none',...(key ? {api_key:key} : {})});
       if (item.task_id !== current.task_id) throw new Error('预约结果与任务不一致，请刷新核对。');
       link(item.task_id, item.id);

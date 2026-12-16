@@ -289,7 +289,64 @@ async function animation(figure,name) {
       '<script>try {parent.bad=1}catch{};throw Error("unsupported")</script></body></html>');
     create('static-art',badge+'<main><svg viewBox="0 0 320 180"><rect width="320" height="180"/></svg></main>'+
       '<button><svg width="640" height="640"><circle r="1"/></svg></button>',{raw_response_truncated:true});
+    const large='<svg id="small" viewBox="0 0 1024 1024"><circle cx="512" cy="512" r="500"/></svg>';
+    const main='<main><svg id="art" viewBox="0 0 640 420"><rect width="640" height="420"/></svg></main>';
+    const decorated='<style>header svg{width:24px;height:24px}</style><header>'+large+'</header>';
+    const defs='<svg viewBox="0 0 2000 2000"><defs><circle r="400"/></defs></svg>';
+    create('header-css','<body style="background:#114455" class="demo" onload="bad=1">'+decorated+main+
+      '<script>document.getElementById("art").setAttribute("data-frame","1")</script></body>');
+    create('inline-css','<header>'+large.replace('<svg ','<svg style="width:24px;height:24px" ')+'</header>'+main);
+    create('hidden-art','<div style="display: none">'+large+'</div>'+main);
+    create('with-sprite',defs+main);
+    create('sprite-only',defs);
+    create('badge-only',decorated);
+    create('badge-canvas',decorated+'<canvas></canvas>');
+    create('hidden-only','<section style="display:none">'+main+'</section>');
+    const script=main+'<script>document.getElementById("art").setAttribute("data-started","yes")</script>';
+    create('refused',script,{state:'generation_failed',reason:'refused'});
+    create('invalid-shape',script,{state:'generation_failed',reason:'SVG 结构不完整'});
+    create('pending',script,{pending:true});
+    const tail='<script>document.getElementById("art").setAttribute("data-started","yes")';
+    for (const [name,first] of [['lone',''],['two','<script>let n=1</script>'],
+        ['json','<script type="application/json">{}</script>'],['comment','<!-- </script> -->']])
+      create('unclosed-'+name,main+first+tail,{ok:true,status:'completed'});
+    create('inline-html','<main><svg viewBox="0 0 300 200"><rect id="box" width=280 height=180 fill=blue />'+
+      '<text>A&nbsp;B</text><use xlink:href="#box"/></svg></main>',{state:'review'});
   },base);
+  for(const id of ['header-css','inline-css','hidden-art','with-sprite']) {
+    await $('#'+id).scrollIntoViewIfNeeded();
+    await $('#'+id+' [data-motion=static]').waitFor();
+    assert(await $('#'+id+' img').evaluate(i=>decodeURIComponent(i.src).includes('id="art"')));
+  }
+  await $('#header-css .view-page').click();
+  const layout=page.frameLocator('.drawing-page');
+  await layout.locator('header img').waitFor();
+  assert.deepEqual(await layout.locator('header img').evaluate(i=>[i.width,i.height]),[24,24]);
+  assert.equal(await layout.locator('body.demo').evaluate(e=>getComputedStyle(e).backgroundColor),'rgb(17, 68, 85)');
+  assert.equal(await layout.locator('[onload],script').count(),0);
+  assert(await layout.locator('main img').evaluate(i=>decodeURIComponent(i.src).includes('data-frame="1"')));
+  await byText('关闭预览').click();
+  await $('#inline-html').scrollIntoViewIfNeeded();
+  await $('#inline-html [data-motion=static]').waitFor();
+  assert(await $('#inline-html img').evaluate(i=>{
+    const bitmap=document.createElement('canvas'), ctx=bitmap.getContext('2d');
+    ctx.drawImage(i,0,0,300,150);
+    return ctx.getImageData(140,70,1,1).data.join(',')==='0,0,255,255';
+  }));
+  for(const type of ['lone','two','json','comment']){
+    const host=$('#unclosed-'+type);
+    await host.scrollIntoViewIfNeeded();
+    await host.locator('[data-motion=static]').waitFor();
+    assert.match(await host.innerText(),/脚本未还原/);
+    assert(!await host.locator('img').evaluate(i=>decodeURIComponent(i.src).includes('data-started')));
+  }
+  for(const id of ['sprite-only','badge-only','badge-canvas','hidden-only','refused','invalid-shape','pending']) {
+    await $('#'+id).scrollIntoViewIfNeeded();
+    const incomplete=['refused','invalid-shape','pending'].includes(id);
+    await $('#'+id+' [data-motion='+(incomplete?'incomplete':'unknown')+']').waitFor();
+    assert.equal(await $('#'+id+' img').getAttribute('src'),null);
+    if(incomplete) assert.equal(await $('#'+id+' .drawing-warning').count(),1);
+  }
   await $('#static-art').scrollIntoViewIfNeeded();
   await $('#static-art [data-motion=static]').waitFor();
   assert(await $('#static-art img').evaluate(i=>decodeURIComponent(i.src).includes('0 0 320 180')));
@@ -362,6 +419,7 @@ async function animation(figure,name) {
   const created=page.waitForResponse(r=>r.url().endsWith('/admission/api/jobs') && r.request().method()==='POST');
   await $('#start').click();
   assert.equal((await created).status(),202);
+  assert.equal((await created).request().postDataJSON().drawing_max_output_tokens,32768);
   phase='admission-finished';
   await $('#recheck-offer').waitFor({timeout:25000});
   assert.equal(await $('#candidate-key').inputValue(),'');
@@ -424,10 +482,17 @@ async function animation(figure,name) {
         output_tokens:8192,max_output_tokens:8192});
       const answer=archived.responses.find(v=>v.question_id===row.question_id && v.side===row.side);
       answer.content=answer.content.slice(0,answer.content.indexOf('function fly')+7);
+      archived.status='running';
+      archived.measurements=archived.measurements.filter(m=>m.question_id!==row.question_id || m.side!=='reference');
       return route.fulfill({json:archived});
     });
     await previousPage.goto(base+'/admission/?report='+json.id);
-    const notice=previousPage.locator('#results .drawing-warning');
+    const missing=previousPage.locator('#results [data-side=reference] .drawing-warning');
+    await missing.scrollIntoViewIfNeeded();
+    assert.match(await missing.innerText(),/尚未结束/);
+    await missing.locator('..').locator('img[hidden]').waitFor({state:'attached'});
+    assert.equal(await missing.locator('..').locator('img').getAttribute('src'),null);
+    const notice=previousPage.locator('#results [data-side=candidate] .drawing-warning');
     await notice.scrollIntoViewIfNeeded({timeout:7000});
     assert.equal(await notice.count(),1);
     assert.match(await notice.innerText(),/输出截断，画作未完成.*8192/);
@@ -510,7 +575,7 @@ async function animation(figure,name) {
   const stock='1'.repeat(32), secret='synthetic-temporary-group-701';
   const batch=await request('/api/ai/v1/admission/temporary',{
     collection:'a'.repeat(32),base_url:'https://synthetic.invalid/v1',model:'synthetic-demo',
-    protocol:'openai',rounds:1,confirm_live:true,offer_recheck:true,drawing_probe:true,
+    protocol:'openai',rounds:1,confirm_live:true,offer_recheck:true,drawing_probe:true,drawing_max_output_tokens:32768,
     candidates:[{stock_id:stock,name:'Eval-Test-默认分组-0.8x',api_key:secret},
       {stock_id:'2'.repeat(32),name:'Eval-Test-夜间分组-0.9x',api_key:'synthetic-temporary-group-702'}],
     idempotency_key:'synthetic-group-browser'});
@@ -528,7 +593,9 @@ async function animation(figure,name) {
   assert.equal(offer.needs_credentials,false);
   assert.equal(offer.trace_requests,0);
   assert.equal(offer.max_requests,2);
-  const scheduled=await request(pathForTask+'/recheck',{confirm_live:true,fingerprint:offer.fingerprint});
+  assert.equal(offer.drawing_max_output_tokens,32768);
+  const scheduled=await request(pathForTask+'/recheck',{confirm_live:true,fingerprint:offer.fingerprint,
+    drawing_max_output_tokens:offer.drawing_max_output_tokens});
   await request('/api/fullblood/admissions/'+complete.items[1].task_id+'/decline',{});
   const final=await request('/fixture/advance/follow',{});
   assert.equal(final.notifications,2);

@@ -45,7 +45,7 @@ class Candy(Live):
     protocol: Literal["responses", "openai", "anthropic"] = "responses"
 
 
-class Admission(Live):
+class Admission(Live, admission.DrawingBudget):
     channel_id: Id
     reference_channel_id: Id
     model: Model
@@ -56,7 +56,7 @@ class Admission(Live):
     idempotency_key: str = Field(min_length=1, max_length=128, description="同一提交重试时保持不变")
 
 
-class Batch(Live):
+class Batch(Live, admission.DrawingBudget):
     reference_channel_id: Id | None = Field(default=None, description="候选模式下指定固定参照，开启双端对照")
     reference_protocol: admission.engine.AdmissionProtocol | None = None
     target_side: Literal["candidate", "reference"] = Field(default="candidate", description="reference 只测参照，候选不发送")
@@ -79,7 +79,7 @@ class TemporaryCandidate(Input):
     api_key: SecretStr = Field(min_length=1, max_length=4096)
 
 
-class TemporaryBatch(Live):
+class TemporaryBatch(Live, admission.DrawingBudget):
     collection: StockId | None = None
     offer_recheck: bool = Field(False, strict=True)
     base_url: str = Field(min_length=1, max_length=1000)
@@ -93,7 +93,7 @@ class TemporaryBatch(Live):
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
-class TemporaryCompare(Input):
+class TemporaryCompare(Input, admission.DrawingBudget):
     offer_recheck: bool = False
     candidate: admission.CandidateInput
     reference: admission.AdmissionSelection | None
@@ -168,6 +168,7 @@ async def submit_batch(body):
             candidate = admission.CandidateInput(**select(channel, "base_url", "api_key", "name"),
                                                  model=body.model, protocol=body.protocol)
             selection = admission.CompareInput(candidate=candidate, rounds=body.rounds, drawing_probe=body.drawing_probe,
+                drawing_max_output_tokens=body.drawing_max_output_tokens,
                 reference=admission.AdmissionSelection(channel_id=body.reference_channel_id or key, model=body.model,
                                                        protocol=body.reference_protocol or body.protocol))
             await manager.enqueue(selection, idempotency_key=f"batch:{batch_id}:{key}",
@@ -245,6 +246,7 @@ async def submit_temporary(body: TemporaryBatch) -> BatchResult:
             continue
         try:
             await manager.enqueue(TemporaryCompare(candidate=candidate, reference=reference, rounds=body.rounds,
+                drawing_max_output_tokens=body.drawing_max_output_tokens,
                 drawing_probe=body.drawing_probe, offer_recheck=body.offer_recheck),
                 idempotency_key=f"temporary:{batch_id}:{key}",
                 batch={"id": batch_id, "temporary": True, "channel_id": key,
@@ -389,7 +391,8 @@ def create_api():
                                                model=body.model, protocol=body.protocol),
             reference=admission.AdmissionSelection(channel_id=body.reference_channel_id, model=body.model,
                                                    protocol=body.reference_protocol or body.protocol),
-            rounds=body.rounds, drawing_probe=body.drawing_probe)
+            rounds=body.rounds, drawing_probe=body.drawing_probe,
+            drawing_max_output_tokens=body.drawing_max_output_tokens)
         manager = await admission._manager()
         return admission_run(await manager.enqueue(selection, idempotency_key="ai:" + body.idempotency_key))
 

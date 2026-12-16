@@ -12,7 +12,7 @@ window.DrawingPreview = (() => {
   function area(svg) {
     const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
     const length = (key, i) => {
-      const value = (svg.getAttribute(key) || '').trim();
+      const value = (svg.style.getPropertyValue(key) || svg.getAttribute(key) || '').trim();
       return /^(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/i.test(value) ? parseFloat(value)
         : box.length === 4 ? box[i] : NaN;
     };
@@ -21,21 +21,32 @@ window.DrawingPreview = (() => {
     return Number.isFinite(width * height) ? Math.min(width * height, 1e9) : null;
   }
 
+  function hidden(node) {
+    for (let depth = 0; node; node = node.parentElement) {
+      if (++depth > 80 || node.hasAttribute('hidden') ||
+          (node.style?.display || node.getAttribute('display')) === 'none' ||
+          (node.style?.visibility || node.getAttribute('visibility')) === 'hidden') return true;
+    }
+    return false;
+  }
+
   function mainCanvas(tree) {
     // Rank only outer canvases, never a nested component, sprite sheet or toolbar icon.
     // Select before testing for shapes: an empty script canvas must not fall back to a logo.
     let best, score = -1;
-    const roots = [...tree.querySelectorAll('svg')].filter(s => s.namespaceURI === NS &&
-      !s.parentElement?.closest('svg,button,nav,template,iframe,object') &&
-      !s.closest('[hidden],[display="none"]'));
-    for (const svg of roots) {
+    for (const svg of tree.querySelectorAll('svg')) {
+      // viewBox describes coordinates, not the displayed size. A tiny CSS badge may use a
+      // larger coordinate system than the entire drawing. Never promote page chrome to art.
+      if (svg.namespaceURI !== NS || svg.parentElement?.closest('svg') ||
+          svg.closest('header,footer,button,nav,form,template,iframe,object,[role="banner"],[role="toolbar"],[role="navigation"],[role="button"],.logo,.avatar,.icon,.brand,.toolbar') ||
+          hidden(svg)) continue;
       const size = area(svg);
-      const names = [svg.id,svg.getAttribute('class'),svg.parentElement?.id,svg.parentElement?.className].join(' ');
-      const decoration = /(?:^|[\s_-])(?:logo|icon|brand|avatar|toolbar)(?:[\s_-]|$)/i.test(names);
-      if (size === 0 || (decoration && (svg.parentElement || roots.length > 1)) ||
-          (svg.closest('header,footer') && (size === null || size <= 64 * 64))) continue;
+      const names = [svg.id,svg.getAttribute('class'),svg.parentElement?.id,svg.parentElement?.getAttribute('class')].join(' ');
+      if (size === 0 || /(?:^|[\s_-])(?:logo|icon|brand|avatar|toolbar|sprite)(?:[\s_-]|$)/i.test(names)) continue;
+      if (svg.querySelector('defs,symbol') &&
+          ![...svg.children].some(n => !n.matches('defs,symbol,title,desc,metadata,style'))) continue;
       const artwork = /(?:^|[\s_-])(?:art|canvas|scene|stage|illustration|drawing)(?:[\s_-]|$)/i.test(names);
-      const rank = (size ?? 128 * 128) + (artwork ? 1 : 0);
+      const rank = (size ?? 128 * 128) + (artwork || svg.closest('main,[role="main"]') ? 1e9 : 0);
       if (rank > score) { best = svg; score = rank; }
     }
     return best;
@@ -66,7 +77,7 @@ window.DrawingPreview = (() => {
       }
     }
     if (![...svg.querySelectorAll('path,circle,rect,line,polyline,polygon,ellipse,use,text')]
-      .some(n => !n.closest('defs,symbol,clipPath,mask,pattern,marker'))) return '';
+      .some(n => !n.closest('defs,symbol,clipPath,mask,pattern,marker') && !hidden(n))) return '';
     svg.removeAttribute('xmlns');
     svg.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', NS);
     if (!svg.hasAttribute('viewBox')) {
@@ -92,7 +103,23 @@ window.DrawingPreview = (() => {
   const pageTags = new Set(('main header footer nav section article aside div span p strong em b i small ' +
     'h1 h2 h3 h4 h5 h6 br hr ul ol li dl dt dd pre code blockquote figure figcaption table thead tbody ' +
     'tfoot tr th td a label button details summary time mark sub sup style').split(' '));
-  function pageSnapshot(markup) {
+  function pageStyle(css) {
+    // SVG roots become images. Rewrite type selectors only, never declaration values or text.
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    const remap = (rules, depth = 0) => {
+      if (depth > 32) throw Error('style depth');
+      for (const rule of rules) {
+        if (rule.type === CSSRule.STYLE_RULE)
+          rule.selectorText = rule.selectorText.replace(/(^|[\s,>+~(])svg(?![\w-])/gi,'$1img');
+        if (rule.cssRules) remap(rule.cssRules, depth+1);
+      }
+    };
+    remap(sheet.cssRules);
+    // Keep raw-text elements in the same parsing context on serialization.
+    return Array.from(sheet.cssRules,r => r.cssText).join('\n').replaceAll('<','\\3c ');
+  }
+  function pageSnapshot(markup, original) {
     const tree = inert(markup);
     if (tree.querySelectorAll('*').length > 5000) return '';
     const css = sharedStyles(tree);
@@ -109,7 +136,7 @@ window.DrawingPreview = (() => {
             if (node.hasAttribute(a)) img.setAttribute(a,node.getAttribute(a));
           }
           if (css.length > remaining) throw Error('style budget');
-          const svg = size !== 0 && svgImage(node,css);
+          const svg = size !== 0 && !hidden(node) && svgImage(node,css);
           if (!svg) { node.remove(); continue; }
           const url = frameURL(svg);
           remaining -= url.length;
@@ -121,26 +148,33 @@ window.DrawingPreview = (() => {
         }
         if (node.namespaceURI !== html || !pageTags.has(tag)) { node.remove(); continue; }
         for (const a of [...node.attributes]) {
-          if (!/^(class|id|style|lang|dir|colspan|rowspan|open)$/.test(a.name)) node.removeAttributeNode(a);
+          if (!/^(class|id|style|lang|dir|colspan|rowspan|open|hidden)$/.test(a.name)) node.removeAttributeNode(a);
         }
         if (tag === 'button') node.disabled = true;
-        if (tag === 'style') {
-          // Re-serialization must never allow a raw-text closing tag to change parser context.
-          node.textContent = node.textContent.replaceAll('<','\\3c ');
-        } else clean(node,depth + 1);
+        if (tag === 'style') node.textContent = pageStyle(node.textContent);
+        else clean(node,depth + 1);
       }
     };
     clean(tree,0);
-    const template = document.createElement('template');
-    template.content.append(tree);
-    const result = template.innerHTML;
-    if (!result.trim() || result.length > 1300000) return '';
+    if (!tree.childElementCount && !tree.textContent.trim()) return '';
+    // A template fragment drops body attributes. Read them from an equally inert page and
+    // copy only layout attributes, including when the displayed frame came from the worker.
+    const source = tree.ownerDocument.createElement('html');
+    source.innerHTML = original;
+    const body = tree.ownerDocument.createElement('body');
+    const sourceBody = source.querySelector(':scope > body');
+    for (const attr of ['id','class','style','lang','dir']) {
+      if (sourceBody?.hasAttribute(attr)) body.setAttribute(attr,sourceBody.getAttribute(attr));
+    }
+    body.append(tree);
+    const result = body.outerHTML;
+    if (result.length > 1300000) return '';
     return '<!doctype html><html><head><meta charset="utf-8">' +
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; ' +
       'style-src \'unsafe-inline\'; img-src data:; connect-src \'none\'; frame-src \'none\'; ' +
       'base-uri \'none\'; form-action \'none\'"><meta name="referrer" content="no-referrer">' +
-      '<style>body{overflow-wrap:anywhere}img{max-width:100%;object-fit:contain}img:not([width]){height:auto}</style></head><body>' +
-      result + '</body></html>';
+      '<style>body{overflow-wrap:anywhere}:where(img){max-width:100%;object-fit:contain}:where(img:not([width])){height:auto}</style></head>' +
+      result + '</html>';
   }
 
   // This trusted relay runs only inside an opaque sandbox. The worker has no browsing context,
@@ -165,9 +199,15 @@ window.DrawingPreview = (() => {
   }
 
   function replay(source, seed) {
-    const tree = inert(source);
+    // The browser implicitly closes a trailing raw-text element at EOF. If our appended
+    // comment becomes script content, even a valid earlier script must not trigger replay.
+    const end = '<!--eval-drawing-end-->';
+    const tree = inert(source + end);
     if (tree.querySelectorAll('*').length > 5000) return Promise.resolve(null);
-    const scripts = [...tree.querySelectorAll('script')].filter(s => !s.src && !s.hasAttribute('src')
+    const blocks = [...tree.querySelectorAll('script')];
+    if (blocks.some(s => s.textContent.endsWith(end) || s.lastChild?.nodeType === 8 &&
+        s.lastChild.data === 'eval-drawing-end')) return Promise.resolve(null);
+    const scripts = blocks.filter(s => !s.src && !s.hasAttribute('src')
       && /^(?:module|(?:text|application)\/javascript)?$/i.test((s.getAttribute('type') || '').trim())).map(s => s.textContent);
     if (!scripts.length) return Promise.resolve(null);
     const convert = node => node.nodeType === 3 ? node.data : {
@@ -326,14 +366,14 @@ window.DrawingPreview = (() => {
     return stage;
   }
 
-  function showPage(markup, message) {
+  function showPage(markup, message, original = markup) {
     const stage = dialog('网页预览');
     const note = document.createElement('p');
     note.className = 'hint';
     note.textContent = message + '只读预览，外链和交互脚本已禁用。';
     stage.append(note);
     try {
-      const page = pageSnapshot(markup);
+      const page = pageSnapshot(markup, original);
       if (!page) throw Error('no page');
       const frame = document.createElement('iframe');
       frame.setAttribute('sandbox','');
@@ -361,9 +401,14 @@ window.DrawingPreview = (() => {
     const page = document.createElement('button');
     page.type = 'button'; page.className = 'secondary view-page'; page.textContent = '网页预览'; page.hidden = true;
     const truncated = evidence.status === 'truncated' || evidence.reason === 'truncated';
-    const incomplete = truncated || evidence.reason === 'incomplete' ||
-      ['incomplete_response','incomplete_stream'].includes(evidence.status) || evidence.ok === false;
-    const warning = (truncated ? '输出截断，画作未完成。' : incomplete ? '未确认回答完整，画作可能不完整。' : '')
+    const pending = evidence.pending || ['running','queued','sending'].includes(evidence.status);
+    const incomplete = evidence.reason === 'incomplete' || evidence.ok === false ||
+      evidence.protocol_completed === false || evidence.transport_completed === false ||
+      (evidence.status && evidence.status !== 'completed') ||
+      (evidence.state && !['generated','review'].includes(evidence.state));
+    const warning = (truncated ? '输出截断，画作未完成。' : pending ? '回答尚未结束，暂不播放画作。' :
+      evidence.state === 'generation_failed' ? '画作生成失败，仅供查看返回内容。' :
+      incomplete ? '未确认回答完整，画作可能不完整。' : '')
       + (evidence.content_truncated ? '回答超过本地保存上限，仅保留前 20 万字符。' : '');
     if (warning) {
       const notice = document.createElement('p');
@@ -415,7 +460,7 @@ window.DrawingPreview = (() => {
         const safe = new Map(frames.map(s => [s, picture(s)]));
         const firstPaint = frames.find(s => safe.get(s));
         if (hasPage && firstPaint) {
-          page.onclick = () => showPage(firstPaint, '使用隔离采样的首个可见画面。');
+          page.onclick = () => showPage(firstPaint, '使用隔离采样的首个可见画面。', code);
         }
         const active = (rendered || []).map(s => safe.get(s)).filter(Boolean);
         const svg = active[0] || picture(code);

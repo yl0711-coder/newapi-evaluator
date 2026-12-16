@@ -16,8 +16,8 @@ async function trackingRequest(op,id,data) {
       signal:AbortSignal.timeout(15000)
     });
     if(!response.ok) return {error:true};
-    const {registered,configured,channel_id,task_id,id:key,delivery,existing,fingerprint,needs_credentials,requests,max_requests,max_output_limit,trace_requests}=await response.json();
-    return {registered,configured,channel_id,task_id,id:key,delivery,existing,fingerprint,needs_credentials,requests,max_requests,max_output_limit,trace_requests};
+    const {registered,configured,channel_id,task_id,id:key,delivery,existing,fingerprint,needs_credentials,requests,max_requests,max_output_limit,trace_requests,drawing_max_output_tokens}=await response.json();
+    return {registered,configured,channel_id,task_id,id:key,delivery,existing,fingerprint,needs_credentials,requests,max_requests,max_output_limit,trace_requests,drawing_max_output_tokens};
   } catch { return {error:true}; }
 }
 async function trackRequest(op,id='',body={}) {
@@ -106,6 +106,7 @@ async function offerGroups(successful,items) {
     label.className='row';
     box.type='checkbox';
     const valid=offer && offer.task_id===item.task && !offer.needs_credentials && !offer.existing &&
+      offer.drawing_max_output_tokens===32768 &&
       [offer.requests,offer.max_requests,offer.max_output_limit].every(n=>Number.isSafeInteger(n) && n>0);
     box.disabled=!valid;
     const msg=valid ? ({app:'飞书审核卡片',webhook:'飞书链接核验',none:'无飞书通知，仅在 Eval 查看'}[offer.delivery])
@@ -134,6 +135,7 @@ async function resolveOffers(accept) {
     if(approved.has(choice)) {
       try {
         const result=await trackRequest('recheck',task,{fingerprint:offer.fingerprint,confirm_live:true,
+          drawing_max_output_tokens:offer.drawing_max_output_tokens,
           confirm_local:offer.delivery==='none'});
         if(result.task_id!==task || !Number.isSafeInteger(result.id)) throw new Error();
         const a=document.createElement('a');

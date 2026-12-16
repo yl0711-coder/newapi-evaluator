@@ -72,8 +72,25 @@ class ProductContracts(unittest.TestCase):
     def test_grade_separates_shape_structure_and_answer(self):
         self.assertEqual(domain.grade("drawing-pelican", ART)[0], "generated")
         self.assertEqual(domain.grade("drawing-random", "<html>"+ART+"</html>")[0], "generated")
-        for scene in ("<svg><g/></svg>", "<canvas></canvas>"):
-            self.assertEqual(domain.grade("drawing-random", "<header>"+ART+"</header>"+scene)[0], "review")
+        header = '<style>header svg{width:24px;height:24px}</style><header>'+ART+'</header>'
+        sprite = '<svg viewBox="0 0 2000 2000"><defs><path d="M0 0"/></defs></svg>'
+        for scene in ("", "<svg><g/></svg>", "<canvas></canvas>", sprite,
+                      '<div hidden>'+ART+'</div>', '<div style="display: none">'+ART+'</div>'):
+            self.assertEqual(domain.grade("drawing-random", header+scene)[0], "generation_failed")
+        for scene in (sprite, header, "<svg/>", "<svg><path></svg>", "<div hidden>"+ART+"</div>"):
+            self.assertEqual(domain.grade("drawing-random", scene+"<main>"+ART+"</main>")[0], "review")
+        self.assertEqual(domain.grade("drawing-random", sprite)[0], "generation_failed")
+        self.assertEqual(domain.grade("drawing-random", ART+"<script>unfinished")[0], "generation_failed")
+        self.assertEqual(domain.grade("drawing-random", header+'<svg><g/></svg><script>draw()</script>')[0], "review")
+        self.assertEqual(domain.grade("drawing-random", '<svg><defs><path id="p"/></defs><use href="#p"/></svg>')[0],
+                         "generated")
+        for contents in ('<rect width=280 height=180 fill=blue />', '<text>A&nbsp;B</text>',
+                         '<rect id="a"/><use xlink:href="#a"/>'):
+            html = '<main><svg viewBox="0 0 300 200">'+contents+'</svg></main>'
+            self.assertEqual(domain.grade("drawing-random", html)[0], "review")
+        for broken in ("<svg><path></svg>", "<svg><rect width=200 />", "<svg><rect></g></svg>",
+                       ART+'<script>let a=1</script><script>unfinished'):
+            self.assertEqual(domain.grade("drawing-random", "<main>"+broken+"</main>")[0], "generation_failed")
         for value in ("", "<svg/>", "<svg><path></svg>", "hello"):
             self.assertEqual(domain.grade("drawing-random", value)[0], "generation_failed")
         self.assertEqual(domain.grade("drawing-random", "<script>f()</script>")[0], "generation_failed")

@@ -29,7 +29,11 @@
 
 ## 绘图与复测
 
-普通、批量、临时准入均可传严格布尔值 `drawing_probe`，默认 false。每轮每端在原六题后追加两道绘图题，每题输出上限 32768 个 Token，总时限各 300 秒。请先核对额外请求量和费用。原六题的请求参数与幂等摘要不变。临时批次可传 `offer_recheck` 请求在成功后暂存候选 Key 等待选择，该选项本身不预约。复测由工作台鉴权的独立预览与确认接口完成。预览给出 `requests`、`max_requests`、`max_output_limit` 与 `trace_requests`。含 ModelTrace v6 和断线重试最多 11 次，详见 [满血检测](fullblood.md)。
+普通、批量、临时准入均可传严格布尔值 `drawing_probe`，默认 false。开启后每轮每端在原六题后追加两道绘图题，总时限分别为 300 秒。核对费用后，同时提交 `"drawing_probe": true` 和整数 `"drawing_max_output_tokens": 32768` 才使用每幅 32768 的上限。省略额度或传 null 时每幅保持 8192，其他数值、字符串、布尔值或未开启绘图却指定额度均返回 422。原六题的参数与幂等摘要不变。
+
+临时批次可传 `offer_recheck` 请求在成功后暂存候选 Key 等待选择，该选项本身不预约。复测由工作台鉴权的独立预览与确认接口完成。预览给出 `requests`、`max_requests`、`max_output_limit`、`drawing_max_output_tokens` 与 `trace_requests`。确认须同时回传预算及原预览指纹。含 ModelTrace v6 和断线重试最多 11 次，详见 [满血检测](fullblood.md)。
+
+新绘图批次在预留名单时绑定每题输出额度。升级前已预留的普通渠道批次和临时分组批次，使用原参数和幂等键补齐时仍按每幅 8192 个输出 Token 执行，即使当时尚未入队任何一项。原单任务也可按相同参数和幂等键取回。修改参数仍返回 HTTP 409。请勿换键尝试恢复原批次。
 
 ## 临时分组准入
 

@@ -13,6 +13,7 @@ from shared.api import Selection
 from shared.registry import Conflict, RegistryError, get_registry
 from . import feishu, main as engine, reporting, storage
 from .jobs import AdmissionManager
+from features.fullblood.domain import DRAWING_OUTPUT
 from .cache_acceptance import build_plan, conclude, parse_completed_event, validate_prefix, MODES, evaluate_sessions
 from features.token_usage.transport import run_paired_check
 from features.protocol_admission.api import app as protocol_app
@@ -47,7 +48,20 @@ class AdmissionSelection(Selection):
         return self
 
 
-class CompareInput(BaseModel):
+class DrawingBudget(BaseModel):
+    # Omit an absent field so the serialized v2.1.2 batch identity is byte-for-byte unchanged.
+    drawing_max_output_tokens: Annotated[int, Field(strict=True, ge=DRAWING_OUTPUT, le=DRAWING_OUTPUT)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="绘图选项开启时显式确认每幅 32768 个输出 Token，旧客户端省略时保持 8192")
+
+    @model_validator(mode="after")
+    def require_drawing_probe(self):
+        if self.drawing_max_output_tokens is not None and not self.drawing_probe:
+            raise ValueError("仅开启绘图专项时可确认绘图预算")
+        return self
+
+
+class CompareInput(DrawingBudget):
     model_config = ConfigDict(extra="forbid")
     candidate: CandidateInput
     reference: AdmissionSelection

@@ -54,7 +54,8 @@ async function admissionRequest(op,id,data) {
     });
     if(!response.ok) return {error:true,status:response.status};
     const body=await response.json();
-    if(op==='check') return {supported:body.paths?.['/admission/temporary']?.post?.operationId==='startTemporaryAdmission'};
+    if(op==='check') return {supported:body.paths?.['/admission/temporary']?.post?.operationId==='startTemporaryAdmission',
+      drawing:!!body.components?.schemas?.TemporaryBatch?.properties?.drawing_max_output_tokens};
     if(op==='catalog') return {channels:body.channels.map(c=>[c.id,c.name]),models:body.models.map(m=>m.model)};
     return {batch_id:body.batch_id,done:body.done,items:body.items.map(x=>({
       index:-x.channel_id-1,task:x.task_id,state:x.state,report:x.report_id,removed:x.report_removed===true,
@@ -183,7 +184,7 @@ $('test').onclick=async()=>{
     model:$('model').value.trim(),protocol:$('protocol').value,base_url:url,
     rounds:$('rounds').valueAsNumber,concurrency:$('all').checked?'all':$('concurrency').valueAsNumber,
     candidates:items.map(item=>({name:item.name,api_key:item.key,...(tracked?{stock_id:item.uid}:{})})),
-    ...(tracked?{collection}:{}),...($('drawing').checked?{drawing_probe:true}:{}),
+    ...(tracked?{collection}:{}),...($('drawing').checked?{drawing_probe:true,drawing_max_output_tokens:32768}:{}),
     ...($('followup').checked?{offer_recheck:true}:{}),
     confirm_live:true,idempotency_key:crypto.randomUUID()
   };
@@ -193,7 +194,9 @@ $('test').onclick=async()=>{
   $('outcomes').replaceChildren();
   testNotice('正在检查 Eval 是否支持临时准入…');
   try {
-    if(!(await evalRequest('check')).supported) stop('请更新 Eval 后端以支持临时准入。');
+    const support=await evalRequest('check');
+    if(!support.supported) stop('请更新 Eval 后端以支持临时准入。');
+    if(body.drawing_probe && !support.drawing) stop('请更新 Eval 后端后再使用绘图专项。');
   } catch(e) {
     testNotice(e.message+' 尚未发送 Key。');
     return finishBatch();

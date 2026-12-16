@@ -198,15 +198,15 @@ def questions_for(injection_probe: bool = False, drawing_probe: bool = False) ->
     return QUESTIONS + (DRAWINGS if drawing_probe else []) + (INJECTION_PROBES if injection_probe else [])
 
 
-def configured_questions(configuration):
+def configured_questions(configuration, *, previous_drawings=False):
     questions = questions_for(configuration.get("injection_probe", False), configuration.get("drawing_probe", False))
     frozen = configuration.get("request_contract")
-    if frozen and configuration.get("drawing_probe"):
+    if (previous_drawings or frozen) and configuration.get("drawing_probe"):
         # Only the previously shipped pair may use the old cap. The queue still verifies the entire
         # reconstructed request fingerprint (including prompts, wire bodies, timing and headers).
         previous = [dict(q, max_tokens=V2_DRAWING_OUTPUT) if q["difficulty"] == "drawing" else q
                     for q in questions]
-        if frozen.get("questions") == previous:
+        if previous_drawings or frozen.get("questions") == previous:
             return previous
     return questions
 

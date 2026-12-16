@@ -150,6 +150,7 @@ class Rechecks:
         digest = domain.fingerprint([cfg["run_id"], cfg["candidate_identity"], target["model"],
                                      target["protocol"], registry_id, mode, destination, profile])
         return {**modeltrace.offer(target["model"], target["protocol"]), "task_id": task_id, "model": target["model"],
+                "drawing_max_output_tokens": domain.DRAWING_OUTPUT,
                 "protocol": target["protocol"], "registry_id": registry_id, "delivery": mode or "none",
                 "fingerprint": digest, "existing": old[0] if old else None,
                 "needs_credentials": not registry_id and not manager.offered_key(task_id)}

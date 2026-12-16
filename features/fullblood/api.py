@@ -7,12 +7,13 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from shared.registry import Conflict, RegistryError
 
-from . import feishu
+from . import domain, feishu
 from .service import get_service
 
 router = APIRouter(prefix="/api/fullblood")
 Id = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Model = Annotated[str, Field(min_length=1, max_length=160)]
+DrawingConfirmation = Annotated[int, Field(strict=True, ge=domain.DRAWING_OUTPUT, le=domain.DRAWING_OUTPUT)]
 
 
 class Plan(BaseModel):
@@ -22,6 +23,7 @@ class Plan(BaseModel):
 
 
 class Enable(Plan):
+    drawing_max_output_tokens: DrawingConfirmation
     fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     confirm_live: bool = False
 
@@ -87,6 +89,7 @@ class Strict(BaseModel):
 
 
 class Decision(Strict):
+    drawing_max_output_tokens: DrawingConfirmation
     fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     confirm_live: bool = False
     confirm_local: bool = False

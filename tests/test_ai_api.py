@@ -1,6 +1,7 @@
 """Authenticated Eval HTTP operations with only synthetic local transports."""
 import asyncio
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -98,6 +99,7 @@ class AITests(unittest.IsolatedAsyncioTestCase):
         schema = (await self.client.get("openapi.json")).json()
         self.assertEqual(schema["security"], [{"workbench": []}])
         self.assertIn("/admission/batches", schema["paths"])
+        self.assertIn("drawing_max_output_tokens", schema["components"]["schemas"]["TemporaryBatch"]["properties"])
         for override in ({"confirm_live": False}, {"confirm_live": 1}, {"channel_ids": []},
                          {"concurrency": 0}, {"channel_ids": [1,1]}, {"api_key": "synthetic-secret"}):
             result = await self.client.post("admission/batches", json={**self.body, **override})
@@ -191,13 +193,108 @@ class AITests(unittest.IsolatedAsyncioTestCase):
                              [body for channel,body in self.sent if channel == "c1.example"])
 
     async def test_cancel_interrupted_reservation(self):
-        import hashlib
         model = ai_api.Batch(**self.body)
         key = hashlib.sha256(b"batch:sample").hexdigest()[:32]
         self.manager.store.reserve_batch(key, hashlib.sha256(model.model_dump_json().encode()).hexdigest(), self.ids, 2)
         result = await self.client.post(f"admission/batches/{key}/cancel")
         self.assertTrue(result.json()["done"])
         self.assertEqual((await self.client.get(await self.submit())).json()["counts"], {"rejected": 3})
+        self.assertFalse(self.sent)
+
+    async def test_drawing_reservations_keep_the_confirmed_cap_across_upgrade(self):
+        await self.manager.stop()
+        store = self.manager.store
+        for temporary in (False, True):
+            path = "admission/temporary" if temporary else "admission/batches"
+            for submitted in (0, 1):
+                with self.subTest(temporary=temporary, submitted=submitted):
+                    token = f"old-{temporary}-{submitted}"
+                    body = dict(self.temporary_body() if temporary else self.body,
+                                idempotency_key=token, drawing_probe=True)
+                    # Use the shipped unversioned reservation format, including the case
+                    # where no first task exists from which to infer the original budget.
+                    if temporary:
+                        payload = ai_api.TemporaryBatch(**body).model_dump(mode="json")
+                        for field in ("collection", "offer_recheck"):
+                            payload.pop(field)
+                        for item in payload["candidates"]:
+                            item.pop("stock_id")
+                        connections = [self.registry.connection_fingerprint(
+                            dict(base_url=body["base_url"], api_key=c["api_key"])) for c in body["candidates"]]
+                        original = json.dumps([payload, connections], sort_keys=True)
+                        ids = [-1, -2]
+                    else:
+                        original = ai_api.Batch(**body).model_dump_json()
+                        ids = self.ids
+                    batch_id = hashlib.sha256((("temporary:" if temporary else "batch:")+token).encode()).hexdigest()[:32]
+                    store.reserve_batch(batch_id, hashlib.sha256(original.encode()).hexdigest(), ids, 2)
+                    if submitted:
+                        enqueue = self.manager.enqueue
+                        async def interrupted(*args, **kwargs):
+                            if kwargs["batch"]["channel_id"] != ids[0]:
+                                raise RuntimeError("interrupted before second item")
+                            return await enqueue(*args, **kwargs)
+                        with patch.object(self.manager, "enqueue", side_effect=interrupted):
+                            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                                await self.client.post(path, json=body)
+                    self.assertEqual(len(store.batch(batch_id)["items"]), submitted)
+                    change = dict(body, drawing_max_output_tokens=32768)
+                    self.assertEqual((await self.client.post(path, json=change)).status_code, 409)
+                    self.assertEqual(len(store.batch(batch_id)["items"]), submitted)
+                    result = await self.client.post(path, json=body)
+                    self.assertEqual(result.status_code, 202)
+                    first = result.json()["items"]
+                    self.assertEqual(len(first), len(ids))
+                    self.assertEqual((await self.client.post(path, json=body)).json()["items"], first)
+                    self.assertEqual((await self.client.post(path, json=dict(body, rounds=2))).status_code, 409)
+                    for item in first:
+                        cfg = store.get(item["task_id"])["configuration"]
+                        self.manager._verify_contract(cfg)
+                        self.assertEqual([q["max_tokens"] for q in main.configured_questions(cfg)[-2:]], [8192,8192])
+                        self.assertEqual([r["body"]["max_tokens"] for r in cfg["request_contract"]["requests"][-2:]],
+                                         [8192,8192])
+            for invalid in ("32768", 32768.0, True, 8192, 32769):
+                invalid_body = dict(body, idempotency_key="bad-drawings", drawing_max_output_tokens=invalid)
+                self.assertEqual((await self.client.post(path, json=invalid_body)).status_code, 422)
+            legacy = dict(body, idempotency_key="old-client-first-use")
+            response = await self.client.post(path, json=legacy)
+            self.assertEqual(response.status_code, 202)
+            for item in response.json()["items"]:
+                cfg = store.get(item["task_id"])["configuration"]
+                self.manager._verify_contract(cfg)
+                self.assertEqual([q["max_tokens"] for q in main.configured_questions(cfg)[-2:]], [8192,8192])
+            current = dict(body, idempotency_key="new-drawings", drawing_max_output_tokens=32768)
+            self.assertEqual((await self.client.post(path, json=dict(current, drawing_probe=False))).status_code, 422)
+            result = await self.client.post(path, json=current)
+            self.assertEqual(result.status_code, 202)
+            tasks = result.json()["items"]
+            self.assertEqual((await self.client.post(path, json=current)).json()["items"], tasks)
+            self.assertEqual((await self.client.post(path, json=dict(body, idempotency_key="new-drawings"))).status_code, 409)
+            for item in tasks:
+                cfg = store.get(item["task_id"])["configuration"]
+                self.manager._verify_contract(cfg)
+                self.assertEqual([q["max_tokens"] for q in main.configured_questions(cfg)[-2:]], [32768,32768])
+        self.assertFalse(self.sent)
+
+    async def test_ordinary_drawing_idempotency_recovers_only_an_exact_prior_request(self):
+        await self.manager.stop()
+        data = dict(channel_id=self.ids[0], reference_channel_id=self.ids[1], model="synthetic-new",
+                    protocol="openai", confirm_live=True, idempotency_key="prior-pair", rounds=1, drawing_probe=True)
+        with patch.object(main, "DRAWINGS", [dict(q, max_tokens=8192) for q in main.DRAWINGS]):
+            original = await self.client.post("admission", json=data)
+        self.assertEqual(original.status_code, 202)
+        recovered = await self.client.post("admission", json=data)
+        self.assertEqual(recovered.status_code, 202)
+        self.assertEqual(recovered.json()["run_id"], original.json()["run_id"])
+        for change in [dict(rounds=2), dict(drawing_probe=False), dict(channel_id=self.ids[2]),
+                       dict(drawing_max_output_tokens=32768)]:
+            self.assertEqual((await self.client.post("admission", json={**data, **change})).status_code, 409)
+        self.assertEqual(len(self.manager.store.list()), 1)
+        fresh = dict(data, idempotency_key="new-pair", drawing_max_output_tokens=32768)
+        self.assertEqual((await self.client.post("admission", json=fresh)).status_code, 202)
+        configs = [j["configuration"] for j in self.manager.store.list()]
+        self.assertEqual(sorted([q["max_tokens"] for q in main.configured_questions(c)[-2:]] for c in configs),
+                         [[8192,8192],[32768,32768]])
         self.assertFalse(self.sent)
 
     async def test_batch_counts_only_complete_answers_and_cache_samples(self):

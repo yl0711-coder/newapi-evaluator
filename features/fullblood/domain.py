@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -73,31 +74,100 @@ def period(now, date=None):
     return max(start, now - RETENTION), min(start + 86400 - 1, now)
 
 
+class _DrawingMarkup(HTMLParser):
+    """Find candidate SVG spans, ignoring page chrome, scripts and definition-only sprites."""
+    _void = set("area base br col embed hr img input link meta param source track wbr".split())
+    _ignore = set(("header footer button nav form template iframe object defs symbol clippath mask pattern "
+                   "marker foreignobject").split())
+    _shapes = set("path rect circle ellipse line use polyline polygon text".split())
+
+    def __init__(self, text):
+        super().__init__()
+        self.lines = [0] + [m.end() for m in re.finditer("\n", text)]
+        self.stack = []
+        self.start = None
+        self.has_shape = self.drawn = self.invalid = self.script = self.scene = False
+        self.in_html = self.html_drawn = self.mismatched = False
+        self.canvases = 0
+        self.text = text
+
+    def _offset(self):
+        line, column = self.getpos()
+        return self.lines[line-1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._void:
+            return
+        if len(self.stack) >= 80:
+            raise ValueError("layout depth")
+        a = {k:v or "" for k,v in attrs}
+        hidden = (self.stack and self.stack[-1][1]) or tag in self._ignore or "hidden" in a or (
+            a.get("role") in {"banner","toolbar","navigation","button"} or
+            a.get("display") == "none" or a.get("visibility") == "hidden" or
+            re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", a.get("style",""), re.I))
+        if self.start is None:
+            if tag in {"html", "body", "main", "div", "figure", "section", "article"}:
+                self.in_html = True
+            hidden = hidden or re.search(r"(?:^|[\s_-])(?:icon|logo|brand|avatar|toolbar|sprite)(?:[\s_-]|$)",
+                                         a.get("id","") + " " + a.get("class",""), re.I)
+            if tag in {"svg","canvas"}:
+                self.canvases += 1
+            if tag == "svg" and not hidden:
+                self.start = self._offset()
+                self.scene = True
+                self.has_shape = False
+                self.mismatched = False
+        if tag == "script" and not hidden:
+            self.script = True
+        if self.start is not None and not hidden and tag in self._shapes:
+            self.has_shape = True
+        self.stack.append((tag, bool(hidden)))
+
+    def handle_endtag(self, tag):
+        if tag in self._void:
+            return
+        if self.start is not None and self.stack[-1][0] != tag:
+            self.mismatched = True
+        for i in range(len(self.stack)-1, -1, -1):
+            if self.stack[i][0] != tag:
+                continue
+            del self.stack[i:]
+            if self.start is not None and not any(t == "svg" for t, _ in self.stack):
+                end = self.text.find(">", self._offset())
+                try:
+                    ElementTree.fromstring(self.text[self.start:end+1])
+                    self.drawn |= self.has_shape
+                except (ElementTree.ParseError, ValueError):
+                    # Inline SVG uses HTML parsing. Unquoted attributes, named HTML entities
+                    # and implicit xlink bindings can render even when XML rejects them.
+                    if self.in_html and self.has_shape and tag == "svg" and not self.mismatched:
+                        self.html_drawn = True
+                    else:
+                        self.invalid = True
+                self.start = None
+            break
+
+
 def _drawing(text):
-    # A complete logo in an HTML page does not establish that the scene was drawn.
-    match = re.search(r"<svg\b", text, re.I)
-    creates_svg = re.search(r"<script\b", text, re.I) and (
-        match or re.search(r"createElement(?:NS)?\s*\([^)]*['\"]svg['\"]", text, re.I))
-    failure = ("review", "脚本绘图待预览") if creates_svg else ("generation_failed", "未识别完整 SVG")
-    if not match:
-        return failure
-    multiple = re.search(r"<svg\b", text[match.end():], re.I) or re.search(r"<canvas\b", text, re.I)
-    xml = ElementTree.XMLPullParser(events=("start", "end"))
-    depth = 0
+    markup = _DrawingMarkup(text)
     try:
-        xml.feed(text[match.start():])
-        for event, node in xml.read_events():
-            depth += 1 if event == "start" else -1
-            if depth == 0:
-                shapes = {"path", "rect", "circle", "ellipse", "line", "use", "polyline", "polygon", "text"}
-                if not any(item.tag.split("}")[-1] in shapes for item in node.iter()):
-                    return failure
-                if multiple:
-                    return "review", "包含多个画布，主画作待核"
-                return "generated", "识别到 SVG"
-    except (ElementTree.ParseError, ValueError):
+        markup.feed(text)
+        markup.close()
+    except (ValueError, AssertionError):
         return "generation_failed", "SVG 结构不完整"
-    return failure
+    if any(tag == "script" for tag, _ in markup.stack):
+        return "generation_failed", "脚本结构不完整"
+    if markup.drawn:
+        if markup.canvases > 1:
+            return "review", "包含多个画布，主画作待核"
+        return "generated", "识别到 SVG"
+    if markup.html_drawn:
+        return "review", "内嵌 SVG 按网页语法解析，画作待核"
+    if markup.invalid or markup.start is not None:
+        return "generation_failed", "SVG 结构不完整"
+    if markup.script and (markup.scene or re.search(r"createElement(?:NS)?\s*\([^)]*['\"]svg['\"]", text, re.I)):
+        return "review", "脚本绘图待预览"
+    return "generation_failed", "未识别完整 SVG"
 
 
 def grade(question_id, answer):
