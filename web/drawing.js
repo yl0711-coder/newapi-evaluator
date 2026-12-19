@@ -333,12 +333,10 @@ window.DrawingPreview = (() => {
         const frames = [];
         let size = 0;
         for (let frame=0; frame<25; frame++) {
-          const markup = doc.innerHTML;
-          size += markup.length;
-          if (size > 3000000) break;
-          frames.push(markup);
-          if (!queue.size) break;
-          for (let step=0; step<8; step++) {
+          // Run the first requestAnimationFrame before capturing the first paint.
+          // Otherwise a one-off drawing callback looks like a looping blank frame.
+          const steps = frame === 0 ? 1 : 8;
+          for (let step=0; step<steps && queue.size; step++) {
             now += 16;
             for (const [i,t] of [...queue]) {
               if (t.due > now) continue;
@@ -347,6 +345,11 @@ window.DrawingPreview = (() => {
               t.fn(now);
             }
           }
+          const markup = doc.innerHTML;
+          size += markup.length;
+          if (size > 3000000) break;
+          frames.push(markup);
+          if (!queue.size) break;
         }
         post(frames);
       } catch { post(null); }
@@ -410,8 +413,9 @@ window.DrawingPreview = (() => {
       return '响应协议异常，无法确认回答是否完整。';
     if (status === 'incomplete_stream' || category === 'stream_interrupted')
       return '响应流未正常结束，画作可能不完整。';
-    if (status === 'incomplete_response' || reason === 'incomplete')
-      return '上游标记回答未完成。';
+    if (status === 'incomplete_response') return '上游标记回答未完成。';
+    // Patrol and rechecks also record incomplete when the stop reason is missing.
+    if (reason === 'incomplete') return '未确认回答正常结束，画作可能不完整。';
     if (status === 'empty' || reason === 'empty_response') return '上游未返回可见的回答正文。';
     if (status === 'unrecognized' || reason === 'invalid_response') return '未识别到有效的响应格式。';
     if (status === 'refused' || reason === 'refused') return '上游拒答或中止了生成。';
@@ -483,7 +487,7 @@ window.DrawingPreview = (() => {
           page.onclick = () => showPage(markup, message, code);
           page.hidden = false;
         }
-        const fragment = scripted ? '未运行绘图脚本，可能只显示按钮或背景。' : '仅显示已返回的静态内容。';
+        const fragment = scripted ? '未运行绘图脚本，可能只显示按钮或背景。' : '仅显示已返回的网页片段。';
         if (warning) {
           img.hidden = true;
           label.textContent = hasPage ? fragment : '请查看已返回的回答代码';

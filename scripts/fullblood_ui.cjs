@@ -279,10 +279,8 @@ async function animation(figure,name) {
     'n.setAttribute("href","#"+id);return n};document.getElementById("discard").replaceChildren();'+
     'document.getElementById("layers").replaceChildren(ref("lower"),ref("upper"),'+
     '\'<rect width="200" height="120" fill="black"/>\');</script>';
-  await page.evaluate(src=>{
-    const box=document.createElement('div');box.id='layers-art';document.body.prepend(box);
-    DrawingPreview.mount(box,src);
-  },layeredArt);
+  const deferredArt=layeredArt.replace('<script>', '<script>requestAnimationFrame(()=>{')
+    .replace('</script>', '});</script>');
   async function checkLayers(image) {
     await image.waitFor();
     const colors=await image.evaluate(async img=>{
@@ -293,18 +291,28 @@ async function animation(figure,name) {
     });
     assert.deepEqual(colors,[[203,50,71,255],[34,128,94,255],[255,255,255,255]]);
   }
-  const layers=$('#layers-art');
-  await layers.scrollIntoViewIfNeeded();
-  await checkLayers(layers.locator('[data-motion=static] img'));
-  await layers.locator('.enlarge').click();
-  await checkLayers($('.drawing-zoom [data-motion=static] img'));
-  await byText('关闭预览').click();
-  await layers.locator('.view-page').click();
-  const layerPage=page.frameLocator('.drawing-page');
-  await checkLayers(layerPage.locator('main img'));
-  assert(await layerPage.locator('button').isDisabled());
-  assert.equal(await layerPage.locator('script,svg').count(),0);
-  await byText('关闭预览').click();
+  for(const [id,source] of [['layers-art',layeredArt],['layers-first-frame',deferredArt]]){
+    phase=id;
+    await page.evaluate(({id,source})=>{
+      const box=document.createElement('div');box.id=id;document.body.prepend(box);
+      DrawingPreview.mount(box,source);
+    },{id,source});
+    const layers=$('#'+id);
+    await layers.scrollIntoViewIfNeeded();
+    await layers.locator('[data-motion]').waitFor();
+    await layers.locator('.view-page').click();
+    const layerPage=page.frameLocator('.drawing-page');
+    await checkLayers(layerPage.locator('main img'));
+    assert(await layerPage.locator('button').isDisabled());
+    assert.equal(await layerPage.locator('script,svg').count(),0);
+    await byText('关闭预览').click();
+    // A single initialization callback must not loop between the background and the drawing.
+    assert.equal(await layers.locator('.drawing-preview').getAttribute('data-motion'),'static');
+    await checkLayers(layers.locator('img'));
+    await layers.locator('.enlarge').click();
+    await checkLayers($('.drawing-zoom [data-motion=static] img'));
+    await byText('关闭预览').click();
+  }
   phase='page-isolation';
   await page.evaluate(base=>{
     const create = (id,source,status={})=>{
@@ -347,7 +355,8 @@ async function animation(figure,name) {
     create('pending',script,{pending:true});
     create('timed-out',partial,{ok:false,status:'error',error_category:'total_timeout',max_output_tokens:32768});
     create('stream-lost',script,{ok:false,status:'error',error_category:'stream_interrupted'});
-    create('no-reason',script,{ok:false,status:'incomplete_response',max_output_tokens:32768});
+    create('explicit-incomplete',script,{ok:false,status:'incomplete_response',max_output_tokens:32768});
+    create('unconfirmed-end',script,{state:'generation_failed',reason:'incomplete',max_tokens:32768});
     create('blank-answer','   ',{ok:false,status:'empty'});
     const tail='<script>document.getElementById("art").setAttribute("data-started","yes")';
     for (const [name,first] of [['lone',''],['two','<script>let n=1</script>'],
@@ -413,15 +422,17 @@ async function animation(figure,name) {
   assert.match(await $('#blank-answer .drawing-warning').innerText(),/未返回可见的回答正文/);
   assert(await $('#blank-answer .view-page').isHidden());
   for(const [id,reason] of [['timed-out',/超过总时限/],['stream-lost',/响应流未正常结束/],
-      ['no-reason',/上游标记回答未完成/]]){
+      ['explicit-incomplete',/上游标记回答未完成/],['unconfirmed-end',/未确认回答正常结束/]]){
     const host=$('#'+id);
     await host.scrollIntoViewIfNeeded();
     await host.locator('[data-motion=incomplete]').waitFor();
     assert.match(await host.locator('.drawing-warning').innerText(),reason);
     assert.doesNotMatch(await host.innerText(),/输出截断|输出上限/);
+    if(id==='unconfirmed-end')assert.doesNotMatch(await host.innerText(),/上游标记/);
     assert.equal(await host.locator('img').getAttribute('src'),null);
     await host.locator('.view-page').click();
     assert.match(await $('.drawing-zoom .hint').innerText(),reason);
+    if(id==='unconfirmed-end')assert.doesNotMatch(await $('.drawing-zoom .hint').innerText(),/上游标记/);
     assert.match(await $('.drawing-zoom .hint').innerText(),/按钮或背景/);
     const fragment=page.frameLocator('.drawing-page');
     const picture=fragment.locator(id==='timed-out'?'header img':'main img');
