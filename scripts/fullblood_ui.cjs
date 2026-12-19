@@ -21,7 +21,8 @@ async function animation(figure,name) {
   await figure.scrollIntoViewIfNeeded();
   const image=figure.locator('img');
   await image.waitFor();
-  await figure.locator('button:visible').first().waitFor();
+  // A page-layout button can appear before the worker has returned a frame.
+  await figure.and(figure.page().locator('[data-motion]')).waitFor();
   assert.equal(await figure.getAttribute('data-motion'),'animated');
   const snap=async n=>image.screenshot({path:path.join(data,name+'-'+n+'.png'),animations:'allow'});
   const measure=(from,to,threshold)=>{
@@ -266,6 +267,44 @@ async function animation(figure,name) {
   assert(await page.evaluate(()=>!window.bad && !document.querySelector('#hostile svg') &&
     !/onload|<script|<image|<iframe|outside\.invalid/i.test(decodeURIComponent(document.querySelector('#hostile img').src))));
   assert.equal(requestsBlocked,0);
+  phase='replace-drawing-layers';
+  // The background alone is a valid image. Check both foreground colors after the
+  // script clears stale art and installs separate SVG references in the same group.
+  const layeredArt='<main><svg viewBox="0 0 200 120" width="200" height="120">'+
+    '<defs><circle id="upper" cx="100" cy="33" r="18" fill="#cb3247"/>'+
+    '<rect id="lower" x="51" y="64" width="98" height="40" fill="#22805e"/></defs>'+
+    '<rect width="200" height="120" fill="white"/><g id="layers"><circle cx="12" cy="12" r="8"/></g>'+
+    '<g id="discard"><rect width="200" height="120"/></g></svg></main><button>换一组</button>'+
+    '<script>const ref = id => {const n=document.createElementNS("http://www.w3.org/2000/svg","use");'+
+    'n.setAttribute("href","#"+id);return n};document.getElementById("discard").replaceChildren();'+
+    'document.getElementById("layers").replaceChildren(ref("lower"),ref("upper"),'+
+    '\'<rect width="200" height="120" fill="black"/>\');</script>';
+  await page.evaluate(src=>{
+    const box=document.createElement('div');box.id='layers-art';document.body.prepend(box);
+    DrawingPreview.mount(box,src);
+  },layeredArt);
+  async function checkLayers(image) {
+    await image.waitFor();
+    const colors=await image.evaluate(async img=>{
+      await img.decode();
+      const canvas=document.createElement('canvas');canvas.width=200;canvas.height=120;
+      const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0,200,120);
+      return [[100,33],[100,84],[12,12]].map(([x,y])=>Array.from(ctx.getImageData(x,y,1,1).data));
+    });
+    assert.deepEqual(colors,[[203,50,71,255],[34,128,94,255],[255,255,255,255]]);
+  }
+  const layers=$('#layers-art');
+  await layers.scrollIntoViewIfNeeded();
+  await checkLayers(layers.locator('[data-motion=static] img'));
+  await layers.locator('.enlarge').click();
+  await checkLayers($('.drawing-zoom [data-motion=static] img'));
+  await byText('关闭预览').click();
+  await layers.locator('.view-page').click();
+  const layerPage=page.frameLocator('.drawing-page');
+  await checkLayers(layerPage.locator('main img'));
+  assert(await layerPage.locator('button').isDisabled());
+  assert.equal(await layerPage.locator('script,svg').count(),0);
+  await byText('关闭预览').click();
   phase='page-isolation';
   await page.evaluate(base=>{
     const create = (id,source,status={})=>{
@@ -306,6 +345,10 @@ async function animation(figure,name) {
     create('refused',script,{state:'generation_failed',reason:'refused'});
     create('invalid-shape',script,{state:'generation_failed',reason:'SVG 结构不完整'});
     create('pending',script,{pending:true});
+    create('timed-out',partial,{ok:false,status:'error',error_category:'total_timeout',max_output_tokens:32768});
+    create('stream-lost',script,{ok:false,status:'error',error_category:'stream_interrupted'});
+    create('no-reason',script,{ok:false,status:'incomplete_response',max_output_tokens:32768});
+    create('blank-answer','   ',{ok:false,status:'empty'});
     const tail='<script>document.getElementById("art").setAttribute("data-started","yes")';
     for (const [name,first] of [['lone',''],['two','<script>let n=1</script>'],
         ['json','<script type="application/json">{}</script>'],['comment','<!-- </script> -->']])
@@ -338,6 +381,9 @@ async function animation(figure,name) {
     await host.scrollIntoViewIfNeeded();
     await host.locator('[data-motion=static]').waitFor();
     assert.match(await host.innerText(),/脚本未还原/);
+    assert.match(await host.locator('.drawing-warning').innerText(),/脚本未闭合/);
+    assert.equal(await host.locator('.view-page').innerText(),'查看网页片段');
+    assert.doesNotMatch(await host.innerText(),/输出截断|输出上限/);
     assert(!await host.locator('img').evaluate(i=>decodeURIComponent(i.src).includes('data-started')));
   }
   for(const id of ['sprite-only','badge-only','badge-canvas','hidden-only','refused','invalid-shape','pending']) {
@@ -362,6 +408,28 @@ async function animation(figure,name) {
   assert.match(localMessage,/本地保存上限/);
   assert.doesNotMatch(localMessage,/输出截断/);
   assert(await $('#local-cut img').isHidden());
+  await $('#blank-answer').scrollIntoViewIfNeeded();
+  await $('#blank-answer [data-motion=incomplete]').waitFor();
+  assert.match(await $('#blank-answer .drawing-warning').innerText(),/未返回可见的回答正文/);
+  assert(await $('#blank-answer .view-page').isHidden());
+  for(const [id,reason] of [['timed-out',/超过总时限/],['stream-lost',/响应流未正常结束/],
+      ['no-reason',/上游标记回答未完成/]]){
+    const host=$('#'+id);
+    await host.scrollIntoViewIfNeeded();
+    await host.locator('[data-motion=incomplete]').waitFor();
+    assert.match(await host.locator('.drawing-warning').innerText(),reason);
+    assert.doesNotMatch(await host.innerText(),/输出截断|输出上限/);
+    assert.equal(await host.locator('img').getAttribute('src'),null);
+    await host.locator('.view-page').click();
+    assert.match(await $('.drawing-zoom .hint').innerText(),reason);
+    assert.match(await $('.drawing-zoom .hint').innerText(),/按钮或背景/);
+    const fragment=page.frameLocator('.drawing-page');
+    const picture=fragment.locator(id==='timed-out'?'header img':'main img');
+    await picture.waitFor();
+    assert(!await picture.evaluate(img=>decodeURIComponent(img.src).includes('data-started')));
+    assert.equal(await fragment.locator('script').count(),0);
+    await byText('关闭预览').click();
+  }
   await $('#canvas-only').scrollIntoViewIfNeeded();
   await $('#canvas-only [data-motion=unknown]').waitFor();
   assert(await $('#canvas-only img').isHidden());
@@ -375,10 +443,11 @@ async function animation(figure,name) {
   assert(await $('#partial-art .enlarge').isHidden());
   await $('#partial-art .view-page').click();
   await page.frameLocator('.drawing-page').locator('header img').waitFor();
-  assert.match(await $('.drawing-zoom .hint').innerText(), /截断/);
+  assert.match(await $('.drawing-zoom .hint').innerText(), /截断.*8192.*按钮或背景/);
   await byText('关闭预览').click();
   await $('#page-only').scrollIntoViewIfNeeded();
   await $('#page-only .view-page').click();
+  assert.match(await $('.drawing-zoom .hint').innerText(),/未能还原绘图脚本/);
   const isolated=page.frameLocator('.drawing-page');
   await isolated.getByText('隔离布局').waitFor();
   assert.equal(await isolated.locator('p').evaluate(e=>getComputedStyle(e).color),'rgb(48, 64, 80)');
@@ -502,6 +571,53 @@ async function animation(figure,name) {
     await card.screenshot({path:path.join(data,'partial-preview.png')});
     await card.locator('.view-page').click();
     await previousPage.frameLocator('.drawing-page').locator('main img').waitFor({timeout:4000});
+    await previousPage.keyboard.press('Escape');
+    phase='historical-drawing-layers';
+    const reportURL='**/admission/api/reports/'+json.id;
+    await previousPage.unroute(reportURL);
+    let empty=false;
+    await previousPage.route(reportURL, route=>{
+      const archived=structuredClone(history);
+      for(const side of ['candidate','reference']){
+        const find=v=>v.question_id==='drawing-random' && v.side===side;
+        const m=archived.measurements.find(find),answer=archived.responses.find(find);
+        answer.content=layeredArt;
+        if(side==='reference'){
+          if(empty)answer.content='';
+          Object.assign(m,{ok:false,status:empty?'error':'protocol_error',
+            error_category:empty?'total_timeout':'protocol_error',protocol_completed:false});
+        }
+      }
+      return route.fulfill({json:archived});
+    });
+    const randomCard=previousPage.locator('#results .evidence-card').filter({
+      has: previousPage.locator('[data-side=candidate] .answer-response pre').filter({hasText:layeredArt})
+    });
+    const preview=side=>randomCard.locator('[data-side='+side+'] .drawing-preview');
+    await previousPage.reload();
+    const good=preview('candidate'),bad=preview('reference');
+    await good.scrollIntoViewIfNeeded();
+    await good.and(previousPage.locator('[data-motion=static]')).waitFor();
+    await checkLayers(good.locator('img'));
+    assert.equal(await good.locator('.drawing-warning').count(),0);
+    await bad.scrollIntoViewIfNeeded();
+    assert.match(await bad.locator('.drawing-warning').innerText(),/协议异常/);
+    assert.doesNotMatch(await bad.innerText(),/输出截断|超时/);
+    await bad.locator('.view-page').click();
+    const fragment=previousPage.frameLocator('.drawing-page');
+    await fragment.locator('main img').waitFor();
+    assert(await fragment.locator('button').isDisabled());
+    assert.equal(await fragment.locator('script').count(),0);
+    assert.match(await previousPage.locator('.drawing-zoom .hint').innerText(),/协议异常.*按钮或背景/);
+    assert(!await fragment.locator('main img').evaluate(img=>decodeURIComponent(img.src).includes('href="#upper"')));
+    await previousPage.keyboard.press('Escape');
+    empty=true;
+    await previousPage.reload();
+    await bad.scrollIntoViewIfNeeded();
+    await bad.locator('img[hidden]').waitFor({state:'attached'});
+    assert.match(await bad.innerText(),/没有可预览的回答正文/);
+    assert.match(await bad.locator('.drawing-warning').innerText(),/超过总时限/);
+    assert(!await bad.locator('.view-page').isVisible());
     assert.equal((await state()).mockRequests,28);
   } finally { await previousPage.close(); }
   phase='task-bound-offer';

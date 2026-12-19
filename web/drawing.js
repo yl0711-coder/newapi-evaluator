@@ -198,25 +198,25 @@ window.DrawingPreview = (() => {
     }, {once:true});
   }
 
-  function replay(source, seed) {
+  async function replay(source, seed) {
     // The browser implicitly closes a trailing raw-text element at EOF. If our appended
     // comment becomes script content, even a valid earlier script must not trigger replay.
     const end = '<!--eval-drawing-end-->';
     const tree = inert(source + end);
-    if (tree.querySelectorAll('*').length > 5000) return Promise.resolve(null);
+    if (tree.querySelectorAll('*').length > 5000) return {issue:'网页元素过多，无法安全还原脚本。'};
     const blocks = [...tree.querySelectorAll('script')];
     if (blocks.some(s => s.textContent.endsWith(end) || s.lastChild?.nodeType === 8 &&
-        s.lastChild.data === 'eval-drawing-end')) return Promise.resolve(null);
+        s.lastChild.data === 'eval-drawing-end')) return {issue:'绘图脚本未闭合，已跳过播放。'};
     const scripts = blocks.filter(s => !s.src && !s.hasAttribute('src')
       && /^(?:module|(?:text|application)\/javascript)?$/i.test((s.getAttribute('type') || '').trim())).map(s => s.textContent);
-    if (!scripts.length) return Promise.resolve(null);
+    if (!scripts.length) return {};
     const convert = node => node.nodeType === 3 ? node.data : {
       tag:node.localName, attrs:Array.from(node.attributes || [], a => [a.name, a.value]),
       children:[...node.childNodes].filter(n => n.nodeType === 1 || n.nodeType === 3).map(convert)
     };
     tree.querySelectorAll('script,iframe,object,embed,img,link,meta').forEach(n => n.remove());
     const input = {scripts, seed, root:convert(tree)};
-    return new Promise(resolve => {
+    const frames = await new Promise(resolve => {
       const frame = document.createElement('iframe');
       frame.hidden = true;
       frame.setAttribute('sandbox', 'allow-scripts');
@@ -247,6 +247,7 @@ window.DrawingPreview = (() => {
         'base-uri \'none\'; form-action \'none\'"><script>(' + relay.toString() + ')()<\/script>';
       document.body.append(frame);
     });
+    return {frames};
   }
 
   // A small SVG-only document for script-generated shapes. It deliberately offers no browser
@@ -291,6 +292,11 @@ window.DrawingPreview = (() => {
           getAttribute(k) { return this.attrs.get(k) ?? null; }
           removeAttribute(k) { this.attrs.delete(k); }
           appendChild(n) { this.childNodes.push(n); return n; }
+          // Generators clear a layer, then replace it with one or more SVG nodes.
+          // String arguments are text, even if they look like SVG markup.
+          replaceChildren(...nodes) {
+            this.childNodes = nodes.map(n => n instanceof Shape ? n : escape(n));
+          }
           append(...nodes) { this.childNodes.push(...nodes); }
           prepend(...nodes) { this.childNodes.unshift(...nodes); }
           insertAdjacentHTML(where, html) { where === 'afterbegin' ? this.prepend(html) : this.append(html); }
@@ -383,8 +389,40 @@ window.DrawingPreview = (() => {
       frame.srcdoc = page;
       stage.append(frame);
     } catch {
-      note.textContent = '无法安全还原网页，请查看回答代码。';
+      note.textContent = message + '无法安全还原网页，请查看回答代码。';
     }
+  }
+
+  function completionWarning(evidence) {
+    const {status, state, reason, error_category: category} = evidence;
+    if (status === 'truncated' || reason === 'truncated') {
+      const cap = evidence.max_output_tokens ?? evidence.max_tokens;
+      return '输出截断，画作未完成。' +
+        (Number.isSafeInteger(cap) && cap > 0 ? '本次输出上限 ' + cap + ' 个 Token。' : '');
+    }
+    if (evidence.pending || ['running','queued','sending'].includes(status))
+      return '回答尚未结束，暂不播放画作。';
+    if (category === 'total_timeout') return '绘图请求超过总时限，未收到完整回答。';
+    if (status === 'timeout' || state === 'timeout' || reason === 'timeout' ||
+        ['timeout','read_timeout','connect_timeout','pool_timeout'].includes(category))
+      return '绘图请求超时，未收到完整回答。';
+    if (status === 'protocol_error' || category === 'protocol_error')
+      return '响应协议异常，无法确认回答是否完整。';
+    if (status === 'incomplete_stream' || category === 'stream_interrupted')
+      return '响应流未正常结束，画作可能不完整。';
+    if (status === 'incomplete_response' || reason === 'incomplete')
+      return '上游标记回答未完成。';
+    if (status === 'empty' || reason === 'empty_response') return '上游未返回可见的回答正文。';
+    if (status === 'unrecognized' || reason === 'invalid_response') return '未识别到有效的响应格式。';
+    if (status === 'refused' || reason === 'refused') return '上游拒答或中止了生成。';
+    if (reason === '脚本结构不完整' || reason === 'SVG 结构不完整') return reason + '，无法播放完整画作。';
+    if (state === 'generation_failed') return '画作生成失败，仅供查看返回内容。';
+    if (status === 'error' || status === 'upstream_error' || state === 'network_error' || state === 'error')
+      return '绘图请求失败，未收到完整回答。';
+    if (evidence.ok === false || evidence.protocol_completed === false || evidence.transport_completed === false ||
+        (status && status !== 'completed') || (state && !['generated','review'].includes(state)))
+      return '未确认回答完整，画作可能不完整。';
+    return '';
   }
 
   function mount(host, source, seed = '', evidence = {}, zoomable = true) {
@@ -400,26 +438,15 @@ window.DrawingPreview = (() => {
     zoom.type = 'button'; zoom.className = 'secondary enlarge'; zoom.textContent = '放大'; zoom.hidden = true;
     const page = document.createElement('button');
     page.type = 'button'; page.className = 'secondary view-page'; page.textContent = '网页预览'; page.hidden = true;
-    const truncated = evidence.status === 'truncated' || evidence.reason === 'truncated';
-    const pending = evidence.pending || ['running','queued','sending'].includes(evidence.status);
-    const incomplete = evidence.reason === 'incomplete' || evidence.ok === false ||
-      evidence.protocol_completed === false || evidence.transport_completed === false ||
-      (evidence.status && evidence.status !== 'completed') ||
-      (evidence.state && !['generated','review'].includes(evidence.state));
-    const warning = (truncated ? '输出截断，画作未完成。' : pending ? '回答尚未结束，暂不播放画作。' :
-      evidence.state === 'generation_failed' ? '画作生成失败，仅供查看返回内容。' :
-      incomplete ? '未确认回答完整，画作可能不完整。' : '')
+    const warning = completionWarning(evidence)
       + (evidence.content_truncated ? '回答超过本地保存上限，仅保留前 20 万字符。' : '');
-    if (warning) {
+    function warn(message) {
       const notice = document.createElement('p');
       notice.className = 'drawing-warning';
-      notice.textContent = warning;
-      const cap = evidence.max_output_tokens ?? evidence.max_tokens;
-      if (truncated && Number.isSafeInteger(cap) && cap > 0) {
-        notice.textContent += '本次输出上限 ' + cap + ' 个 Token。';
-      }
-      figure.append(notice);
+      notice.textContent = message;
+      figure.prepend(notice);
     }
+    if (warning) warn(warning);
     if (zoomable) {
       img.onclick = zoom.onclick = () => mount(dialog('画作预览'),source,seed,evidence,false);
       img.style.cursor = 'zoom-in';
@@ -440,28 +467,41 @@ window.DrawingPreview = (() => {
       if (didStart || !figure.isConnected) return;
       didStart = true;
       try {
+        if (warning && !source?.trim()) {
+          img.hidden = true;
+          label.textContent = '没有可预览的回答正文';
+          figure.dataset.motion = 'incomplete';
+          return;
+        }
         if (!source || source.length > limit) return fail();
         const code = source.trim().replace(/^\x60\x60\x60(?:html|svg|xml)?\s*/i, '').replace(/\s*\x60\x60\x60$/, '');
         const scripted = /<script\b/i.test(code);
         const hasPage = /<(?:html|body|main|header|section|div|article|figure|p|h[1-6]|table|ul|ol|button|canvas)\b/i.test(code);
-        if (hasPage) {
+        // Never offer the unpainted shell while a complete answer is still rendering.
+        function offerPage(markup, message) {
+          if (!hasPage) return;
+          page.onclick = () => showPage(markup, message, code);
           page.hidden = false;
-          page.onclick = () => showPage(code, warning + (scripted ? '显示原始排版，未还原脚本。' : ''));
         }
+        const fragment = scripted ? '未运行绘图脚本，可能只显示按钮或背景。' : '仅显示已返回的静态内容。';
         if (warning) {
           img.hidden = true;
-          label.textContent = hasPage ? '可查看已返回的网页片段' : '请查看已返回的回答代码';
+          label.textContent = hasPage ? fragment : '请查看已返回的回答代码';
+          page.textContent = '查看网页片段';
+          offerPage(code, warning + fragment);
           figure.dataset.motion = 'incomplete';
           return;
         }
-        const rendered = scripted ? await replay(code, seed || code) : null;
+        const {frames:rendered, issue} = scripted ? await replay(code, seed || code) : {};
         if (!figure.isConnected) return;
         const frames = [...new Set(rendered || [])];
         const safe = new Map(frames.map(s => [s, picture(s)]));
         const firstPaint = frames.find(s => safe.get(s));
-        if (hasPage && firstPaint) {
-          page.onclick = () => showPage(firstPaint, '使用隔离采样的首个可见画面。', code);
-        }
+        const fallback = scripted && !firstPaint;
+        const explanation = fallback ? (issue || '未能还原绘图脚本。') + '静态内容可能只有按钮或背景。' : '';
+        if (explanation) warn(explanation);
+        if (issue) page.textContent = '查看网页片段';
+        offerPage(firstPaint || code, firstPaint ? '使用隔离采样的首个可见画面。' : explanation);
         const active = (rendered || []).map(s => safe.get(s)).filter(Boolean);
         const svg = active[0] || picture(code);
         if (!svg) return fail();

@@ -299,7 +299,7 @@ function renderTechnicalEvidence() {
       block.append(Workbench.node('h3',`${names[side]} · ${endpointText(report[side])}`),Workbench.node('p',responseStatus(measurement),'hint endpoint-status'));
       if (measurement.upstream_error_message) block.append(Workbench.node('p',`上游错误信息：${measurement.upstream_error_message}`,'upstream-error-message'));
       if (measurement.upstream_error_truncated) block.append(Workbench.node('p','上游错误字段超过保存预算，已截断。','notice upstream-error-truncated'));
-      if (question.difficulty === 'drawing' && (response.content || measurement.status === 'truncated')) {
+      if (question.difficulty === 'drawing' && (response.content || measurement.ok === false || measurement.status === 'truncated')) {
         const artwork = Workbench.node('div','','admission-artwork');
         block.append(artwork);
         DrawingPreview.mount(artwork, response.content, key + ':' + response.content,
