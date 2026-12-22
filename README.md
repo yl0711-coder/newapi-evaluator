@@ -8,7 +8,7 @@
 
 ## 启动
 
-需要 Python 3.10+。首次安装：
+需要 Python 3.11+。首次安装：
 
 ```bash
 python3 -m venv .venv

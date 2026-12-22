@@ -4,4 +4,4 @@ httpcore==1.0.9
 uvicorn[standard]==0.52.4
 cryptography==50.0.1
 PyYAML==6.0.3
-Pillow==12.3.0
+Pillow==13.0.0

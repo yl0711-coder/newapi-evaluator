@@ -20,7 +20,7 @@
 
 ## 启动与自测
 
-需要 Python 3.10 或更高版本。推荐在项目目录建立虚拟环境：
+需要 Python 3.11 或更高版本。推荐在项目目录建立虚拟环境：
 
 ```powershell
 python -m venv .venv

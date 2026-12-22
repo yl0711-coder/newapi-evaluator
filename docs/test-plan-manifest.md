@@ -8,7 +8,7 @@
 - `kind`：结果解析所需的分类。
 - `expected_modules`：需要逐模块核对收集的 Python 模块；其他组为空列表。
 
-清单只描述测试，不读取业务数据库、不加载凭据、不发真实请求。以下 `python` 指仓库支持的 Python 3.10+ 解释器；实际测试环境按候选版本安装 `requirements.txt`。查看清单使用：
+清单只描述测试，不读取业务数据库、不加载凭据、不发真实请求。以下 `python` 指仓库支持的 Python 3.11+ 解释器；实际测试环境按候选版本安装 `requirements.txt`。查看清单使用：
 
 `integrity` 登记 `channel-monitor-inspect`（60秒）与 `channel-monitor-browser`（180秒），`tests.test_channel_monitor` 进入 Python 非零收集门禁。检查半小时、五次机会及退避、质量2/3轮独立计数、故障与质量统一四条保护、延迟单次连通性复测、本轮完整飞书白名单恢复和先确认补位、多渠道故障持久熔断与全集复验解除，以及管理回读、人工状态、未知请求、确认API和精确目标审计；管理及模型端均使用合成回环服务，飞书只替换外部读取传输。功能与接口见 [渠道自动启停](newapi-channel-monitor.md)。
 

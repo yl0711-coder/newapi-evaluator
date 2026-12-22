@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-09-27T06:21:51Z",
-  "updated_at": "2026-12-22T06:22:43Z",
+  "updated_at": "2026-12-22T08:23:40Z",
   "files": {
     ".dockerignore": {
       "role": "index",
@@ -53,15 +53,15 @@
     },
     "README.md": {
       "role": "index",
-      "sha256": "d80405708826b51fe8c7b90beb7d9083c21bc713808030dbc534f30d0c98b6d4",
+      "sha256": "048d07f908d7374aeb6e282199ce8bbcb73223c3b047107dd9b411088a6b363d",
       "size": 29668,
-      "normalized_sha256": "d80405708826b51fe8c7b90beb7d9083c21bc713808030dbc534f30d0c98b6d4"
+      "normalized_sha256": "048d07f908d7374aeb6e282199ce8bbcb73223c3b047107dd9b411088a6b363d"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "fe22459bfe3417b9b6687278fb2b8946408684ed0dd2a3610da1c28717148e2f",
-      "size": 168452,
-      "normalized_sha256": "fe22459bfe3417b9b6687278fb2b8946408684ed0dd2a3610da1c28717148e2f"
+      "sha256": "332ee370ebc93e0b3b6587742888ef293bc3cbc13a4b001186760dcf63585ed7",
+      "size": 168919,
+      "normalized_sha256": "332ee370ebc93e0b3b6587742888ef293bc3cbc13a4b001186760dcf63585ed7"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -185,9 +185,9 @@
     },
     "docs/ai-rules/PROJECTS.md": {
       "role": "index",
-      "sha256": "a05ed75689673c33659641e22e7406ac05537a57c21c486324b345986a693e63",
+      "sha256": "7b9acb6c380f0901d0c44109288676df1f570dc7ee298e2c2ea8c1b5fc624dc1",
       "size": 6246,
-      "normalized_sha256": "a05ed75689673c33659641e22e7406ac05537a57c21c486324b345986a693e63"
+      "normalized_sha256": "7b9acb6c380f0901d0c44109288676df1f570dc7ee298e2c2ea8c1b5fc624dc1"
     },
     "docs/ai-rules/PROJECT_RULES.template.md": {
       "role": "index",
@@ -335,9 +335,9 @@
     },
     "docs/test-plan-manifest.md": {
       "role": "index",
-      "sha256": "bad51574447f54f6252e07928f882a4d743afc7865a72181dff374c85b4f813c",
+      "sha256": "d9f17f154075b040639c562aa9f5e582ace27b508b996c731c51681f92afaf50",
       "size": 11959,
-      "normalized_sha256": "bad51574447f54f6252e07928f882a4d743afc7865a72181dff374c85b4f813c"
+      "normalized_sha256": "d9f17f154075b040639c562aa9f5e582ace27b508b996c731c51681f92afaf50"
     },
     "docs/token-usage-monitor-api.md": {
       "role": "index",
@@ -1288,9 +1288,9 @@
     },
     "features/reasoning/README.md": {
       "role": "index",
-      "sha256": "920343129a1e4c15b7400b6db2aa533fbeaccbd7a119a980642c03a5da97e9fb",
+      "sha256": "d762356968278b005e3acade598c5295132dc2170a7b8cb76d05df4b271f668a",
       "size": 6635,
-      "normalized_sha256": "920343129a1e4c15b7400b6db2aa533fbeaccbd7a119a980642c03a5da97e9fb"
+      "normalized_sha256": "d762356968278b005e3acade598c5295132dc2170a7b8cb76d05df4b271f668a"
     },
     "features/reasoning/api.py": {
       "role": "index",
@@ -1756,9 +1756,9 @@
     },
     "requirements.txt": {
       "role": "index",
-      "sha256": "b4d6cf645d9b7545bf83906a679bdb10f225982ea30abf52a0a87eebca6b1754",
+      "sha256": "b37591b89223c5f20a75a48f4d84bb915a25921dee86e7564daf7a54fc005f14",
       "size": 123,
-      "normalized_sha256": "b4d6cf645d9b7545bf83906a679bdb10f225982ea30abf52a0a87eebca6b1754"
+      "normalized_sha256": "b37591b89223c5f20a75a48f4d84bb915a25921dee86e7564daf7a54fc005f14"
     },
     "run.py": {
       "role": "index",

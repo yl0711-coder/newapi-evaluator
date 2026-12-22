@@ -7,7 +7,7 @@
 | 项目类型 | 维护范围 | 运行技术与身份 |
 | --- | --- | --- |
 | 中转站极限测试实验室 | `relay_lab/` 五模式引擎、CLI、指标、配置、安全及独立控制台；`tests/`、`configs/`、`scripts/` 的对应测试 | Python 3.11+；httpx、PyYAML；独立 Git common-dir。CLI/控制台既有实现保留，新增 Web API 按 G5 使用 FastAPI |
-| 模型测试工作台及其功能 worktree | `workbench.py`、`shared/`、`features/admission`、`features/stability`、`features/reasoning`、工作台静态资源及 `features/capacity` 适配 | Python 3.10+，FastAPI，HTML/JS/CSS，httpx、SQLite；实际依赖见 requirements.txt |
+| 模型测试工作台及其功能 worktree | `workbench.py`、`shared/`、`features/admission`、`features/stability`、`features/reasoning`、工作台静态资源及 `features/capacity` 适配 | Python 3.11+，FastAPI，HTML/JS/CSS，httpx、SQLite；实际依赖见 requirements.txt |
 | newapi-evaluator-upload 系列与 api-envantor | 独立版本的渠道质量评估平台；按所在版本的 README、run_selftests.py 或 selftest.py 核对 | 不把工作台 scripts/test_all.py 当成这里必然存在的入口 |
 | 国产模型速度快测、定时稳定性测试、nexus-shell | 既有单工具与门户；已整合功能的历史源码仍按本次任务明确范围维护 | Python 工具及 Vue 前端保留既有栈，不因 G5 自动迁移 |
 | 验收、存档、提取副本 | 只读审查或指定提交验证，不编辑产品代码 | 同 SHA 且文件相同可复用静态审查；独立验收仍需独立环境和新数据 |
