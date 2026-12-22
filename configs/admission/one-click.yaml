@@ -1,0 +1,87 @@
+# One-click admission contract template.
+# This file contains no credentials and defaults to local Mock execution.
+schema_version: admission-manifest/v1
+run:
+  task_set_version: terminal-bench-admission/v1
+  scorer_version: official-grader/v1
+  live_default: false
+  max_infrastructure_retries: 1
+
+model:
+  family: gpt
+  name: gpt-6-astra
+  protocol: openai_responses
+
+tasks:
+  main:
+    - id: cancel-async-tasks
+      version: terminal-bench-admission/v1
+    - id: path-tracing-reverse
+      version: terminal-bench-admission/v1
+    - id: regex-chess
+      version: terminal-bench-admission/v1
+  control_pool:
+    - control-all-pass-01
+    - control-all-pass-02
+    - control-all-pass-03
+    - control-all-pass-04
+    - control-all-pass-05
+  control_selection:
+    mode: deterministic_random
+    seed_field: run_id
+    count: 2
+
+grader:
+  version: official-grader/v1
+  mode: local_sandbox
+  network: disabled
+
+resources:
+  cpu_count: 2
+  memory_mib: 4096
+  disk_mib: 8192
+  task_timeout_seconds: 900
+  run_timeout_seconds: 3600
+  observation_seconds: 1800
+  terminal_bench_concurrency: 1
+
+thresholds:
+  min_main_pass_rate: 1.0
+  min_control_pass_rate: 1.0
+  max_error_rate: 0.0
+  max_p95_latency_ms: 120000
+  min_stability_success_rate: 0.99
+  max_consecutive_failures: 1
+
+cache:
+  min_samples: 3
+  min_hit_rate: 0.90
+  high_confidence_hit_rate: 0.95
+  denominator: successful_complete_usage_only
+
+latency:
+  percentiles: [50, 95, 99]
+  denominator: sent_requests_with_observed_completion
+  missing_value: null
+
+stability:
+  observation_seconds: 1800
+  sample_interval_seconds: 60
+  max_consecutive_failures: 1
+  unknown_is_failure: true
+  timeout_is_failure: true
+  infrastructure_error_is_failure: true
+
+feishu:
+  enabled: false
+  mode: outbox_card
+  webhook_url: null
+  app_id: null
+  app_secret: null
+  app_token: null
+  table_id: null
+  notify_on: [passed, failed, incomplete, blocked]
+  buttons: [view, cancel, pause, resume]
+  include_url: false
+  include_api_key: false
+  include_raw_response: false

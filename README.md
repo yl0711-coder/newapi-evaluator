@@ -51,6 +51,8 @@ python3 -m venv .venv
 
 准入报告中的缓存命中率只采用上游上报字段，四种协议的字段、分母和缺失值口径见 [准入缓存命中率](docs/admission-cache-hit-rate.md)。
 
+一键准入与持续监控的统一 run 合同见 [Eval 一键准入与持续监控设计](docs/eval-one-click-admission-monitoring.md)。第一阶段提供脱敏 manifest、状态机、三主两控任务合同、指标与结论门禁，以及只读的 `/api/admission/control-plane/meta` 元数据接口。该阶段默认 Mock，不发送真实上游请求，不改变现有六题准入、报告、历史、导出和队列路径。
+
 准入预设新增 **GPT-6 Astra**（`gpt-6-astra`），固定使用 Responses；推理强度 low，每题 `max_output_tokens=4096`（含推理）。技术报告展示推理用量与完成状态。[参数与验证说明](docs/admission-gpt6.md)。
 
 **Gemini 家族准入**沿用六题双端流式对照。在“测试模型”选择 Gemini 4 Carbon、Neon、Hydrogen、Argon，或 Gemini 3 的 Pro、Flash、Flash-Lite 预设。预设默认使用 Chat Completions，双端使用各自的兼容接口地址和相同的模型 ID。Google 官方参照端可使用 `https://generativelanguage.googleapis.com/v1beta/openai`。Gemini Chat 请求给每题至少 4096 个输出 Token，给上游默认思考和正文留出空间。报告区分内容过滤、截断和异常结束。上游明确报告零推理 Token 且流中只有正文时，才计算正文 Token/s。模型清单和接口见 [Google 模型文档](https://aistudio.google.com/docs/models) 与 [OpenAI 兼容接口](https://aistudio.google.com/docs/openai)。

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from shared.api import Selection
 from shared.registry import Conflict, RegistryError, get_registry
-from . import feishu, main as engine, reporting, storage
+from . import control_plane, feishu, main as engine, reporting, storage
 from .jobs import AdmissionManager
 from .cache_acceptance import build_plan, conclude, parse_completed_event, validate_prefix, MODES, evaluate_sessions
 from features.token_usage.transport import run_paired_check
@@ -193,6 +193,12 @@ app.state.feishu_writer = None
 app.state.admission_manager = None
 app.state.token_usage_check = run_paired_check
 app.get("/api/meta")(engine.meta)
+
+
+@app.get("/api/admission/control-plane/meta")
+async def admission_control_plane_meta():
+    """Return the side-effect-free one-click admission contract."""
+    return control_plane.control_plane_meta()
 
 
 @app.get("/api/cache-acceptance/meta")
