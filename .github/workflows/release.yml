@@ -14,7 +14,7 @@ permissions: {}
 jobs:
   verify:
     name: Test application and container
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-eval-build]
     timeout-minutes: 20
     permissions:
       contents: read
@@ -73,7 +73,7 @@ jobs:
   publish:
     name: Publish multi-architecture image
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-eval-build]
     timeout-minutes: 30
     permissions:
       contents: read
