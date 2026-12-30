@@ -6,6 +6,7 @@
   <link rel="stylesheet" href="/assets/common.css">
   <link rel="stylesheet" href="./assets/app.css">
   <script src="/assets/common.js" defer></script>
+  <script src="./assets/resampling-view.js" defer></script>
   <script src="./assets/app.js" defer></script>
 </head>
 <body>
@@ -93,7 +94,7 @@
     </div>
     <section class="comparison">
       <div class="dialog-heading">
-        <div><h2>本轮样本 <span id="sample-count" class="badge">0 / 6</span></h2><p class="hint">按提交顺序排列。上游自报的模型名无法单独证明身份。</p></div>
+        <div><h2>本轮样本 <span id="sample-count" class="badge">0 / 6</span></h2><p class="hint">按提交顺序排列。出图后在浏览器自动检测插值放大痕迹，无法据此认定原生分辨率或模型身份。</p></div>
         <div class="actions">
           <button id="compare" type="button" class="secondary" aria-pressed="false" hidden>只看图片</button>
           <button id="clear" type="button" class="secondary" disabled>清空本轮</button>

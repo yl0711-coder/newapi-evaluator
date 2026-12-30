@@ -49,6 +49,11 @@
     $('#sample-count').textContent = samples.length + ' / ' + limit;
     $('#empty-state').hidden = samples.length > 0;
     $('#clear').disabled = running > 0 || samples.length === 0;
+    const landscape = samples.length > 0 && samples.every(s => s.ratio > 1);
+    $('#samples').classList.toggle('landscape',landscape);
+    if (landscape) {
+      $('#samples').style.setProperty('--frame-ratio',String(Math.min(2.5,...samples.map(s => s.ratio))));
+    }
     $('#compare').hidden = samples.filter(s => s.url).length < 2;
     $('#compare').disabled = running > 0;
     $('#generate-all').disabled = running > 0 || available < channels.length;
@@ -259,11 +264,14 @@
     const heading = Workbench.node('h3', '渠道 ' + sample.channel + ' · 样本 ' + String(sample.number).padStart(2, '0'));
     heading.append(Workbench.node('span', protocols[report.settings.protocol].name, 'badge'));
     const caption = Workbench.node('div', '', 'sample-caption');
-    caption.append(heading, Workbench.node('div',report.settings.model +
-      (image ? '  ·  ' + image.width + ' × ' + image.height : ''), 'hint'));
+    const model = Workbench.node('div',report.settings.model,'hint');
+    caption.append(heading, model);
     if (image) {
+      sample.ratio = image.width/image.height;
+      model.append(Workbench.node('span',image.width + ' × ' + image.height,'actual-size'));
       const bytes = pngBytes(image.b64_json);
-      sample.url = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
+      const file = new Blob([bytes], {type:'image/png'});
+      sample.url = URL.createObjectURL(file);
       const preview = document.createElement('img');
       preview.className = 'sample-image'; preview.src = sample.url;
       preview.alt = '生图质量样本 ' + sample.number;
@@ -274,6 +282,12 @@
       full.title = '在新标签页查看原尺寸';
       full.append(preview);
       card.append(full);
+      if (typeof ImageResampling !== 'undefined') {
+        caption.append(ImageResampling.enqueue(file,metadata,evidence));
+      } else {
+        metadata.resampling = {status:'unavailable',reason:'worker_error'};
+        caption.append(Workbench.node('p','插值放大检测未加载，图片仍可下载。','hint'));
+      }
     } else {
       card.classList.add('failed');
       card.append(Workbench.node('div', '本次未得到有效图片', 'failure-art'));
@@ -427,6 +441,7 @@
   }
 
   function clearSamples() {
+    if (typeof ImageResampling !== 'undefined') ImageResampling.clear();
     for (const sample of samples) if (sample.url) URL.revokeObjectURL(sample.url);
     samples.length = 0;
     nextSample = 1;

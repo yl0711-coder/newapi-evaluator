@@ -155,6 +155,8 @@ def main():
                 stability_health = json.loads(get("/stability/api/health"))
                 assert stability_health["scheduled_integrity_executor"] == health["scheduled_integrity_executor"]
             assert len(get("/image-quality/assets/app.js")) > 100
+            assert b"ImageResampling" in get("/image-quality/assets/resampling-view.js")
+            assert b"self.onmessage" in get("/image-quality/assets/resampling.js")
             inspected = json.loads(command(["docker", "exec", active, "python", "-m",
                                              "features.image_quality", "inspect-config", "--config",
                                              "tests/fixtures/image_quality/config.json"]))

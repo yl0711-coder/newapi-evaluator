@@ -18,7 +18,7 @@ let app, appExit, appError, browser, logs = '', phase = 'startup';
 const startupFailure = () => Object.assign(new Error('owned_ui_server_start_failed'),{code:'OWNED_UI_START_FAILED'});
 let rejectFixture;
 const fixtureFailure = new Promise((resolve,reject)=>{rejectFixture=reject;});
-let finishFirstChannel, concurrentJpeg;
+let finishFirstChannel, concurrentJpeg, concurrentPng;
 let firstChannelArrived;
 const firstChannelReady = new Promise(resolve=>{firstChannelArrived=resolve;});
 async function serveFixture(req, res) {
@@ -34,7 +34,7 @@ async function serveFixture(req, res) {
     // This channel cannot finish until the second channel is already displayed.
     finishFirstChannel = () => {
       res.writeHead(200,{'Content-Type':'application/json'});
-      res.end(fs.readFileSync(path.join(root,'tests/fixtures/image_quality/response.json')));
+      res.end(JSON.stringify({data:[{b64_json:concurrentPng}]}));
     };
     firstChannelArrived();
     return;
@@ -458,14 +458,29 @@ Promise.race([fixtureFailure,(async () => {
   await page.locator('#clear').click(); assert.equal(await page.locator('.sample-card').count(),0);
   await page.reload(); assert.equal(await page.locator('#api-key').inputValue(),'');
   phase = 'image_parallel_channels';
-  concurrentJpeg = execFileSync(python,['-B','-c',[
-    'import sys',
-    'from PIL import Image, ImageDraw',
-    'im = Image.new("RGB", (640, 960), "#f0cb85")',
-    'd = ImageDraw.Draw(im)',
-    'd.ellipse((150, 310, 490, 650), fill="#1b6155")',
-    'im.save(sys.stdout.buffer, format="JPEG")',
-  ].join('\n')],{timeout:10000}).toString('base64');
+  // Synthetic same-scene controls. Pillow enlarges only the first, using two
+  // separate passes so neither the worker nor its math creates its own oracle.
+  [concurrentPng,concurrentJpeg] = JSON.parse(execFileSync(python,['-B','-c',`
+import base64, io, json
+import numpy as np
+from PIL import Image
+def scene(w,h):
+    y,x = np.ogrid[:h,:w]
+    x,y = x/w,y/h
+    sky = np.zeros((h,w,3)) + [215,141,100] + (1-y[...,None])*[30,76,67]
+    sky[((x-.67)*w/h)**2 + (y-.38)**2 < .17**2] = [255,241,188]
+    for i,c in enumerate(([166,100,75],[101,94,73],[36,88,82],[18,54,55])):
+        ridge = .52+i*.115 + .09*np.sin(6*x+i*2) + .038*np.cos(18*x+i) + .007*np.cos(91*x-i)
+        sky[y>ridge] = c
+    grain = np.random.default_rng(17).normal(0,5,(h,w,1))
+    return Image.fromarray(np.clip(sky+grain,0,255).astype('uint8'))
+def encode(im,fmt):
+    out = io.BytesIO()
+    im.save(out,format=fmt)
+    return base64.b64encode(out.getvalue()).decode()
+first = scene(418,235).resize((418,540),Image.Resampling.BICUBIC).resize((960,540),Image.Resampling.BICUBIC)
+print(json.dumps([encode(first,"PNG"),encode(scene(961,541),"JPEG")]))
+`],{timeout:10000,maxBuffer:2*1024*1024}));
   const secondOrigin = 'http://127.0.0.1:'+secondUpstream.address().port;
   const firstPanel = page.locator('.composer[data-channel="1"]');
   const secondPanel = page.locator('.composer[data-channel="2"]');
@@ -514,8 +529,31 @@ Promise.race([fixtureFailure,(async () => {
   await page.locator('.sample-card[data-source-channel="1"] img').waitFor();
   await page.locator('.sample-image').evaluateAll(imgs=>Promise.all(imgs.map(img=>img.decode())));
   assert.deepEqual(await page.locator('#samples .sample-card').evaluateAll(cards=>cards.map(c=>c.dataset.sourceChannel)),['1','2']);
-  assert.deepEqual(await page.locator('.sample-image').evaluateAll(imgs=>imgs.map(img=>img.naturalWidth)),[64,640]);
+  assert.deepEqual(await page.locator('.sample-image').evaluateAll(imgs=>imgs.map(img=>img.naturalWidth)),[960,961]);
+  await page.locator('[data-source-channel="1"] .resampling[data-state="matched"]').waitFor({timeout:20000});
+  await page.locator('[data-source-channel="2"] .resampling[data-state="inconclusive"]').waitFor({timeout:20000});
+  assert.equal(requests.length,dualStart+2);
   const dualReport = JSON.parse(await page.locator('.sample-card pre').first().textContent());
+  const check = dualReport.resampling, fit = check.rows[check.candidate];
+  assert.equal(check.method,'bicubic-grid-v1');
+  assert.deepEqual([check.peaks.x.grid,check.peaks.y.grid,fit.width,fit.height],[418,235,418,235]);
+  assert.ok(fit.exact_channels_pct > 97 && fit.exact_pixels_pct > 92);
+  assert.ok(fit.within_one_pct > 99.9 && fit.mae < .04 && check.gap_pp > 5);
+  assert.ok(check.rows.some(r=>r.kernel==='linear' && r.width===418 && r.height===235));
+  assert.ok(check.rows.some(r=>r.width===418 && r.height===234));
+  assert.ok(check.rows.some(r=>r.width===419 && r.height===235));
+  assert.equal(JSON.parse(await page.locator('.sample-card pre').last().textContent()).resampling.reason,'lossy');
+  const checkDetails = page.locator('.resampling details').first();
+  await checkDetails.locator('summary').click();
+  assert.equal(await checkDetails.locator('tbody tr').count(),check.rows.length);
+  await page.setViewportSize({width:390,height:900});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await checkDetails.locator('summary').click();
+  const metricDownload = page.waitForEvent('download');
+  await page.locator('.sample-card').first().getByRole('button',{name:'导出指标'}).click();
+  const exported = fs.readFileSync(await (await metricDownload).path(),'utf8');
+  assert.deepEqual(JSON.parse(exported).resampling,check);
+  assert.doesNotMatch(exported,/synthetic-image-first|Synthetic concurrent|iVBORw0KGgo|127\.0\.0\.1/);
   assert.deepEqual(dualReport.settings.decode_limits,{max_edge:14000,max_megapixels:32,max_image_mib:110});
   assert.equal(dualReport.channel_number,1);
   assert.equal(await page.locator('.sample-card.failed').count(),0);
@@ -529,6 +567,9 @@ Promise.race([fixtureFailure,(async () => {
     assert.equal(await page.locator('.composer').first().isVisible(),false);
     const boxes = await page.locator('.sample-image').evaluateAll(imgs=>imgs.map(img=>img.getBoundingClientRect().toJSON()));
     assert.ok(Math.abs(boxes[0].top-boxes[1].top)<=2 && boxes[0].right<=boxes[1].left && boxes[1].right<=width);
+    assert.ok(Math.abs(boxes[0].height-boxes[1].height)<2 && boxes[0].height<boxes[0].width*.6);
+    assert.equal(await page.locator('.resampling-heading:visible').count(),2);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     await page.locator('.comparison').screenshot({path:path.join(data,'image-quality-comparison-'+width+'.png')});
   }
   await page.locator('#compare').click();
@@ -549,6 +590,39 @@ Promise.race([fixtureFailure,(async () => {
   assert.equal(await page.locator('.composer').count(),1);
   assert.equal(await page.locator('.sample-image').count(),3);
   await page.locator('#clear').click();
+  assert.equal(await page.locator('.resampling').count(),0);
+  phase = 'image_local_analysis';
+  const beforeAnalysis = requests.length;
+  const local = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 96;
+    const png = () => new Promise(resolve=>canvas.toBlob(resolve));
+    const transparent = await png(), ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#808080'; ctx.fillRect(0,0,96,96);
+    const flat = await png();
+    canvas.width = 31;
+    const tiny = await png();
+    function enqueue(file) {
+      const metadata = {image:{upstream_mime_type:'image/png'}};
+      const box = ImageResampling.enqueue(file,metadata,document.createElement('pre'));
+      return {metadata,box};
+    }
+    const running = enqueue(flat), queued = enqueue(flat);
+    const wasQueued = queued.metadata.resampling.status === 'queued';
+    queued.box.querySelector('button').click();
+    running.box.querySelector('button').click();
+    const discarded = enqueue(flat);
+    ImageResampling.clear();
+    const checks = [flat,transparent,tiny,new Blob(['invalid'])].map(enqueue);
+    for (let i=0; i<200 && checks.some(c=>!c.metadata.resampling.reason); i++) {
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    return {wasQueued,late:!!discarded.metadata.resampling.reason,
+      reasons:[running,queued,...checks].map(c=>c.metadata.resampling.reason)};
+  });
+  assert.deepEqual(local,{wasQueued:true,late:false,
+    reasons:['cancelled','cancelled','weak_peaks','transparent','too_small','worker_error']});
+  assert.equal(requests.length,beforeAnalysis);
   for (let i=0;i<5;i++) await page.locator('#add-channel').click();
   assert.equal(await page.locator('#add-channel').isDisabled(),true);
   assert.equal(await page.locator('.composer').count(),6);
