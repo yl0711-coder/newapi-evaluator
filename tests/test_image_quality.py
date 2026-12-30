@@ -6,9 +6,12 @@ import json
 import logging
 import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+import warnings
 import zlib
 from unittest.mock import patch
 from urllib.parse import quote
@@ -49,11 +52,11 @@ def inline_image(raw=None):
     return {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(raw or synthetic_png()).decode()}}
 
 
-def synthetic_jpeg(size=(24, 16)):
+def synthetic_jpeg(size=(24, 16), *, orientation=6):
     output = io.BytesIO()
     exif = Image.Exif()
     exif[0x010E] = "synthetic-private-description"
-    exif[0x0112] = 6
+    exif[0x0112] = orientation
     Image.new("RGB", size, (21, 93, 80)).save(output, "JPEG", exif=exif)
     return output.getvalue()
 
@@ -164,6 +167,52 @@ class SettingsTests(unittest.TestCase):
             engine.normalize_png(synthetic_jpeg(), "image/jpeg", engine.DecodeLimits(max_edge=20))
         engine.check_dimensions((7680, 4320), engine.DecodeLimits(max_megapixels=40))
 
+    def test_overlapping_decodes_leave_process_warning_policy_untouched(self):
+        first, second = synthetic_png(), synthetic_png((17, 23))
+        entered, overlap, release = threading.Event(), threading.Event(), threading.Event()
+        prepare = engine.prepare_png
+
+        def interleave(raw):
+            if raw == first:
+                entered.set()
+                self.assertTrue(overlap.wait(5))
+            else:
+                overlap.set()
+                self.assertTrue(release.wait(5))
+            return prepare(raw)
+
+        with warnings.catch_warnings(), patch.object(engine, "prepare_png", interleave):
+            before = list(warnings.filters)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(engine.normalize_png, first)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    during = list(warnings.filters)
+                    two = pool.submit(engine.normalize_png, second)
+                    self.assertEqual(one.result(5)[1:3], (16, 24))
+                finally:
+                    release.set()
+                self.assertEqual(two.result(5)[1:3], (17, 23))
+            self.assertEqual(warnings.filters, before)
+            self.assertEqual(during, before)
+
+    def test_decode_respects_stricter_pillow_limits_even_if_warnings_are_ignored(self):
+        samples = [(synthetic_png(), "image/png"), (synthetic_jpeg(), "image/jpeg")]
+        with warnings.catch_warnings(), patch.object(Image, "MAX_IMAGE_PIXELS", 300):
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            for raw, kind in samples:
+                with self.subTest(kind=kind), self.assertRaisesRegex(engine.InvalidImage, "invalid_image"):
+                    engine.normalize_png(raw, kind)
+
+    def test_png_header_beyond_pixel_budget_is_rejected_before_pillow(self):
+        chunks = list(png_chunks(synthetic_png()))
+        chunks[0] = b"IHDR", struct.pack(">II", 11000, 11000) + chunks[0][1][8:]
+        with patch.object(Image, "open", side_effect=AssertionError("unexpected decode")):
+            with self.assertRaises(engine.ImageSizeLimit) as caught:
+                engine.normalize_png(make_png(chunks))
+        self.assertEqual((caught.exception.width, caught.exception.height, caught.exception.reason),
+                         (11000, 11000, "max_megapixels"))
+
     def test_readonly_inspection_excludes_url_and_secrets(self):
         result = engine.inspect_settings(engine.Settings(base_url="https://synthetic.example/v1"))
         self.assertEqual(result["model"], "gpt-image-2")
@@ -257,6 +306,56 @@ class SettingsTests(unittest.TestCase):
 
 
 class GenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_jpeg_exif_is_private_in_the_decode_worker_for_both_protocols(self):
+        logger = logging.getLogger("PIL.TiffImagePlugin")
+        for protocol in ("openai-images", "gemini"):
+            for orientation, size in ((1, (24, 16)), (6, (16, 24))):
+                with self.subTest(protocol=protocol, orientation=orientation):
+                    encoded = base64.b64encode(synthetic_jpeg(orientation=orientation)).decode()
+                    if protocol == "gemini":
+                        data = gemini_response({"inlineData": {"mimeType": "image/jpeg", "data": encoded}})
+                    else:
+                        data = upstream_image(output_format="jpeg", data=[{"b64_json": encoded}])
+                    body = engine.GenerationInput(**payload(protocol=protocol, prompt="synthetic-private-description"))
+                    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=data))
+                    with self.assertLogs(logger, level=logging.DEBUG) as captured:
+                        report = await engine.generate(body, transport)
+                        logger.debug("unrelated caller")
+                    self.assertEqual(report["status"], "success")
+                    self.assertEqual((report["image"]["width"], report["image"]["height"]), size)
+                    self.assertTrue(any("unrelated caller" in line for line in captured.output))
+                    self.assertFalse(any("synthetic-private-description" in line for line in captured.output))
+                    self.assertNotIn(b"synthetic-private-description", base64.b64decode(report["image"]["b64_json"]))
+
+    async def test_failed_decode_does_not_silence_unrelated_or_reused_threads(self):
+        logger = logging.getLogger("PIL.TiffImagePlugin")
+        loop = asyncio.get_running_loop()
+        worker_active = asyncio.Event()
+        release = threading.Event()
+
+        def failed_decode(_image):
+            logger.debug("private decode")
+            loop.call_soon_threadsafe(worker_active.set)
+            if not release.wait(5):
+                raise AssertionError("other thread did not run")
+            raise OSError("invalid metadata")
+
+        raw = synthetic_jpeg()
+        with ThreadPoolExecutor(max_workers=1) as pool, self.assertLogs(logger, level=logging.DEBUG) as logs:
+            with patch.object(engine.ImageOps, "exif_transpose", failed_decode):
+                failure = loop.run_in_executor(pool, engine.normalize_png, raw, "image/jpeg")
+                try:
+                    await asyncio.wait_for(worker_active.wait(), 3)
+                    logger.debug("unrelated during")
+                finally:
+                    release.set()
+                with self.assertRaisesRegex(engine.InvalidImage, "invalid_image"):
+                    await failure
+            await loop.run_in_executor(pool, logger.debug, "unrelated after")
+        self.assertEqual([r.getMessage() for r in logs.records if r.getMessage().startswith("unrelated")],
+                         ["unrelated during", "unrelated after"])
+        self.assertFalse(any("private decode" in line for line in logs.output))
+
     async def test_configurable_pixel_limits_report_observed_dimensions_without_resizing(self):
         data = gemini_response(inline_image(synthetic_png((1300, 1000))))
         def handler(request):

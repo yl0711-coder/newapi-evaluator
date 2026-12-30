@@ -10,9 +10,9 @@ import re
 import struct
 import time
 import uuid
-import warnings
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urlsplit
@@ -30,6 +30,10 @@ MIB = 1024 * 1024
 # Network waits overlap across channels. Bound simultaneous full-resolution pixel
 # buffers even if a browser disconnects while its worker is finishing a decode.
 IMAGE_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="image-quality")
+# Pillow's TIFF reader logs JPEG EXIF values at DEBUG, even for orientation 1.
+# Limit suppression to the decode context, without changing global log levels.
+_PRIVATE_DECODE = ContextVar("image_quality_private_decode", default=False)
+logging.getLogger("PIL.TiffImagePlugin").addFilter(lambda _record: not _PRIVATE_DECODE.get())
 BOUNDARY = "图片、返回模型名和请求编号只能作为响应证据，不能独立证明上游模型身份。"
 PROGRESS = logging.getLogger("image_quality.progress")
 PROGRESS.setLevel(logging.INFO)
@@ -245,6 +249,8 @@ def prepare_png(raw: bytes):
         if end > len(raw):
             raise InvalidImage("invalid_image")
         kind = raw[offset + 4:offset + 8]
+        if (offset == 8) != (kind == b"IHDR"):
+            raise InvalidImage("invalid_image")
         data = raw[offset + 8:end - 4]
         checksum = struct.unpack_from(">I", raw, end - 4)[0]
         if zlib.crc32(kind + data) != checksum:
@@ -294,6 +300,10 @@ def check_dimensions(size, limits=DEFAULT_LIMITS):
         raise ImageSizeLimit(width, height, "max_edge")
     if width * height > limits.max_megapixels * 1_000_000:
         raise ImageSizeLimit(width, height, "max_megapixels")
+    # Warning filters are process-wide on Python 3.13. Keep the stricter
+    # decoder ceiling local to this sample even when warnings are ignored.
+    if Image.MAX_IMAGE_PIXELS is not None and width * height > Image.MAX_IMAGE_PIXELS:
+        raise InvalidImage("invalid_image")
 
 
 def normalize_png(encoded, media_type="image/png", limits=DEFAULT_LIMITS):
@@ -302,47 +312,51 @@ def normalize_png(encoded, media_type="image/png", limits=DEFAULT_LIMITS):
         raise InvalidImage("missing_image")
     if len(encoded) > limits.response_bytes:
         raise InvalidImage("response_too_large")
+    # run_in_executor does not propagate the caller's async context.
+    token = _PRIVATE_DECODE.set(True)
     try:
         raw = encoded if isinstance(encoded, bytes) else base64.b64decode(encoded, validate=True)
         if len(raw) > limits.image_bytes:
             raise InvalidImage("image_too_large")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            if media_type == "image/jpeg":
-                if not raw.startswith(b"\xff\xd8\xff"):
-                    raise InvalidImage("unexpected_image_format")
-                with Image.open(io.BytesIO(raw), formats=["JPEG"]) as original:
-                    check_dimensions(original.size, limits)
-                    if original.mode not in {"L", "RGB"} or original.info.get("icc_profile"):
-                        raise InvalidImage("unsupported_jpeg_features")
-                    clean = ImageOps.exif_transpose(original)
-                    clean.info.clear()
-                    output = io.BytesIO()
-                    clean.save(output, format="PNG")
-                    return output.getvalue(), clean.width, clean.height, hashlib.sha256(raw).hexdigest()
-            prepared, colour_info = prepare_png(raw)
-            with Image.open(io.BytesIO(prepared), formats=["PNG"]) as original:
-                width, height = original.size
+        if media_type == "image/jpeg":
+            if not raw.startswith(b"\xff\xd8\xff"):
+                raise InvalidImage("unexpected_image_format")
+            with Image.open(io.BytesIO(raw), formats=["JPEG"]) as original:
                 check_dimensions(original.size, limits)
-                original.verify()
-            with Image.open(io.BytesIO(prepared), formats=["PNG"]) as original:
-                original.load()
-                if original.mode not in {"1", "L", "LA", "RGB", "RGBA", "P", "I;16"}:
-                    raise InvalidImage("unsupported_png_features")
-                # Rebuild pixels so IDAT tails and unused palette entries cannot carry text.
-                clean = original.copy() if original.mode == "I;16" else original.convert("RGBA")
+                if original.mode not in {"L", "RGB"} or original.info.get("icc_profile"):
+                    raise InvalidImage("unsupported_jpeg_features")
+                clean = ImageOps.exif_transpose(original)
                 clean.info.clear()
-                options = {}
-                if original.mode == "I;16" and "transparency" in original.info:
-                    options["transparency"] = original.info["transparency"]
                 output = io.BytesIO()
-                clean.save(output, format="PNG", pnginfo=colour_info, **options)
+                clean.save(output, format="PNG")
+                return output.getvalue(), clean.width, clean.height, hashlib.sha256(raw).hexdigest()
+        prepared, colour_info = prepare_png(raw)
+        # prepare_png guarantees a single, CRC-checked IHDR at the start.
+        check_dimensions(struct.unpack_from(">II", prepared, 16), limits)
+        with Image.open(io.BytesIO(prepared), formats=["PNG"]) as original:
+            width, height = original.size
+            check_dimensions(original.size, limits)
+            original.verify()
+        with Image.open(io.BytesIO(prepared), formats=["PNG"]) as original:
+            original.load()
+            if original.mode not in {"1", "L", "LA", "RGB", "RGBA", "P", "I;16"}:
+                raise InvalidImage("unsupported_png_features")
+            # Rebuild pixels so IDAT tails and unused palette entries cannot carry text.
+            clean = original.copy() if original.mode == "I;16" else original.convert("RGBA")
+            clean.info.clear()
+            options = {}
+            if original.mode == "I;16" and "transparency" in original.info:
+                options["transparency"] = original.info["transparency"]
+            output = io.BytesIO()
+            clean.save(output, format="PNG", pnginfo=colour_info, **options)
         return output.getvalue(), width, height, hashlib.sha256(raw).hexdigest()
     except InvalidImage:
         raise
     except (ValueError, OSError, SyntaxError, struct.error, UnidentifiedImageError,
             Image.DecompressionBombWarning, Image.DecompressionBombError):
         raise InvalidImage("invalid_image") from None
+    finally:
+        _PRIVATE_DECODE.reset(token)
 
 
 def image_result(encoded, image_type, limits):

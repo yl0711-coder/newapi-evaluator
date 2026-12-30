@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-09-27T06:21:51Z",
-  "updated_at": "2026-12-30T03:26:12Z",
+  "updated_at": "2026-12-30T04:07:06Z",
   "files": {
     ".dockerignore": {
       "role": "index",
@@ -59,9 +59,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "880c50fada3ceea78c821ff9c3430376aeb5339dd740dd46e7e7bca0c786e54e",
-      "size": 184342,
-      "normalized_sha256": "880c50fada3ceea78c821ff9c3430376aeb5339dd740dd46e7e7bca0c786e54e"
+      "sha256": "642d872ded14519d0167cdd800213f25c2d85dd32c7b900c59f5a76bc0a98feb",
+      "size": 184394,
+      "normalized_sha256": "642d872ded14519d0167cdd800213f25c2d85dd32c7b900c59f5a76bc0a98feb"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -263,9 +263,9 @@
     },
     "docs/image-quality-testing.md": {
       "role": "index",
-      "sha256": "4e9a534ccfbf7d9c244c37a8ef0759f6f4ffc5ddd9d26095b84d46907acb8e12",
-      "size": 10775,
-      "normalized_sha256": "4e9a534ccfbf7d9c244c37a8ef0759f6f4ffc5ddd9d26095b84d46907acb8e12"
+      "sha256": "4a5a30d40bfc24aac50aac5b8d612de8b3bb1b6b2e26bd502cbdd63b04eaeef5",
+      "size": 11242,
+      "normalized_sha256": "4a5a30d40bfc24aac50aac5b8d612de8b3bb1b6b2e26bd502cbdd63b04eaeef5"
     },
     "docs/integrity-monitor-api.md": {
       "role": "index",
@@ -881,9 +881,9 @@
     },
     "features/image_quality/engine.py": {
       "role": "index",
-      "sha256": "1adfa0195ade7b74b928611c65310a570d8e3bafd0fab46fb6da545b3bdbce11",
-      "size": 23792,
-      "normalized_sha256": "1adfa0195ade7b74b928611c65310a570d8e3bafd0fab46fb6da545b3bdbce11"
+      "sha256": "2ff8f4c41a1321e9da62c018fa036d96c3346f9d39e795da84bf1490f2392366",
+      "size": 24587,
+      "normalized_sha256": "2ff8f4c41a1321e9da62c018fa036d96c3346f9d39e795da84bf1490f2392366"
     },
     "features/image_quality/media.py": {
       "role": "index",
@@ -2416,9 +2416,9 @@
     },
     "tests/test_image_quality.py": {
       "role": "observe",
-      "sha256": "d2957dc9c3e0e1a2c82fb66b03fb8cba1139909707ea4249e44d7733a8708130",
-      "size": 41904,
-      "normalized_sha256": "d2957dc9c3e0e1a2c82fb66b03fb8cba1139909707ea4249e44d7733a8708130"
+      "sha256": "042e1f380e6ec384a790fa31d11c0747e9f5d66e924fd85ec63b002e19b8b64f",
+      "size": 47563,
+      "normalized_sha256": "042e1f380e6ec384a790fa31d11c0747e9f5d66e924fd85ec63b002e19b8b64f"
     },
     "tests/test_image_quality_http.py": {
       "role": "observe",
