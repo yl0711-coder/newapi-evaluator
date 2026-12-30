@@ -11,32 +11,94 @@
 <body>
 <main class="page">
   <header class="image-heading">
-    <div><p class="eyebrow">IMAGE QUALITY / GPT-IMAGE-2</p><h1>生图模型质量测试</h1></div>
-    <p class="muted">用同一份提示词与参数观察不同连接的表现。<br>画面质量由你判断；返回字段不构成模型身份证明。</p>
+    <div><p class="eyebrow">IMAGE QUALITY</p><h1>生图模型质量测试</h1></div>
+    <div class="channel-tools">
+      <button type="button" id="add-channel" class="secondary" disabled>＋ 增加渠道</button>
+      <span id="channel-count" class="hint" aria-live="polite">1 / 6 个渠道</span>
+    </div>
   </header>
-  <div class="image-workspace">
+  <div class="image-workspace" id="workspace">
+    <div class="channel-options" id="channel-options" hidden>
+      <label class="check"><input type="checkbox" id="sync-prompt" checked>同步提示词（开启时以渠道 1 为准）</label>
+      <p class="hint">各渠道独立选择接口、模型和规格。每组都需单独填写 Key 并确认费用。</p>
+    </div>
+    <div id="composers" class="composer-grid">
     <section class="panel composer">
-      <h2>创建一个样本</h2>
-      <form id="image-form">
-        <label>Base URL<input id="base-url" type="url" required maxlength="2048" placeholder="https://relay.example.com/v1" autocomplete="off"></label>
-        <p class="hint">支持服务根地址、带 /v1 的地址或完整生图接口地址。</p>
-        <label>API Key<input id="api-key" type="password" required maxlength="4096" autocomplete="off" spellcheck="false"></label>
-        <label>请求模型<input id="model" value="gpt-image-2" readonly></label>
-        <label>提示词<textarea id="prompt" rows="7" required maxlength="16000" placeholder="描述画面主体、构图、细节与风格…"></textarea></label>
-        <div class="two compact">
-          <label>图片尺寸<select id="size"><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option><option value="1024x1024">1024 × 1024</option></select></label>
-          <label>质量<select id="quality"><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
+      <div class="composer-heading">
+        <h2>创建一个样本</h2>
+        <button class="text-action remove-channel" type="button" hidden>移除</button>
+      </div>
+      <form id="image-form" autocomplete="off">
+        <fieldset class="protocols">
+          <legend>原生接口</legend>
+          <label><input type="radio" name="protocol" value="openai-images" checked>GPT Images</label>
+          <label><input type="radio" name="protocol" value="gemini">Gemini</label>
+        </fieldset>
+        <div class="field-heading">
+          <label for="model-preset" id="model-label">请求模型</label>
+          <button type="button" class="text-action" id="model-mode">手动填写</button>
         </div>
+        <select id="model-preset" required><option value="">加载模型选项…</option></select>
+        <input id="model" placeholder="输入模型 ID" maxlength="167" spellcheck="false" autocapitalize="none" required hidden disabled>
+        <div class="field-heading">
+          <label for="base-url">接口地址</label>
+          <button type="button" class="text-action" id="official-url">填入官方地址</button>
+        </div>
+        <input id="base-url" type="url" required maxlength="2048" aria-describedby="address-hint" spellcheck="false" autocapitalize="none">
+        <label class="check url-mode"><input type="checkbox" id="exact-url">使用完整地址，不补全路径</label>
+        <p id="address-hint" class="hint address-hint"></p>
+        <label>API Key<input id="api-key" type="password" required maxlength="4096" autocomplete="off" spellcheck="false"></label>
+        <label>提示词<textarea id="prompt" rows="4" required maxlength="16000" placeholder="描述画面主体、构图、细节与风格…"></textarea></label>
+        <div class="two compact" id="gpt-options">
+          <label>图片尺寸<select id="size">
+            <option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option>
+            <option value="1024x1024">1024 × 1024</option><option value="3840x2160">3840 × 2160</option>
+            <option value="2160x3840">2160 × 3840</option><option value="auto">自动</option>
+          </select></label>
+          <label>质量<select id="quality">
+            <option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option>
+            <option value="xhigh">XHigh</option><option value="max">Max</option><option value="auto">自动</option>
+          </select></label>
+        </div>
+        <div class="two compact" id="gemini-options" hidden>
+          <label>宽高比<select id="aspect-ratio"><option value="">模型默认</option></select></label>
+          <label>分辨率<select id="image-size"><option value="">模型默认</option></select></label>
+        </div>
+        <p class="hint">可用规格和费用取决于所选模型和渠道。</p>
+        <details id="decode-settings" class="decode-settings">
+          <summary>高清图片设置</summary>
+          <p class="hint">按实际像素接收，非标准 4K 也可用。以下设置仅影响本地接收和解码，调高会增加内存占用。</p>
+          <label>最长边（像素）<input id="max-edge" type="number" min="1" max="16384" step="1"></label>
+          <label>总像素上限（百万像素）<input id="max-megapixels" type="number" min="1" max="40" step="1"></label>
+          <label>原图文件上限（MiB）<input id="max-image-mib" type="number" min="1" max="160" step="1"></label>
+          <p class="hint">最高 16384 像素、4000 万像素、160 MiB。响应额度自动计入 Base64 开销。</p>
+          <button type="button" class="text-action" id="reset-limits">恢复默认上限</button>
+        </details>
         <label>等待上限（秒）<input id="timeout" type="number" min="1" max="600" value="600" required></label>
+        <label class="check"><input id="fetch-image-url" type="checkbox">若只返回链接，允许额外读取 1 次公网 HTTPS 图片，不转发 Key。</label>
         <label class="check"><input id="confirm-live" type="checkbox" required>确认向上述地址发送本次 1 次生图请求，可能产生费用。</label>
-        <div class="actions"><button id="generate" type="submit">生成样本</button><button id="cancel" type="button" class="secondary" hidden>停止等待</button></div>
+        <div class="actions"><button id="generate" type="submit" disabled>生成样本</button><button id="cancel" type="button" class="secondary" hidden>停止等待</button></div>
         <p id="run-status" class="status" role="status" aria-live="polite"></p>
         <p id="form-error" class="error" role="alert"></p>
       </form>
-      <p class="hint">Key 仅本轮临时使用，提交后清空输入框。图片与评价只保留在当前页面，刷新会清空。</p>
+      <p class="hint">提交后清空 Key。图片与评分只在本页保留，刷新后清空。</p>
     </section>
+    </div>
+    <div id="batch-controls" hidden>
+      <div class="actions">
+        <button id="generate-all" type="button">同时生成</button>
+        <button id="cancel-all" type="button" class="secondary" hidden>全部停止等待</button>
+      </div>
+      <p id="batch-status" class="hint" role="status"></p>
+    </div>
     <section class="comparison">
-      <div class="dialog-heading"><div><h2>本轮样本 <span id="sample-count" class="badge">0 / 6</span></h2><p class="hint">每个连接建议多次采样，参数相同的样本再作比较。</p></div><button id="clear" type="button" class="secondary" disabled>清空本轮</button></div>
+      <div class="dialog-heading">
+        <div><h2>本轮样本 <span id="sample-count" class="badge">0 / 6</span></h2><p class="hint">按提交顺序排列。上游自报的模型名无法单独证明身份。</p></div>
+        <div class="actions">
+          <button id="compare" type="button" class="secondary" aria-pressed="false" hidden>只看图片</button>
+          <button id="clear" type="button" class="secondary" disabled>清空本轮</button>
+        </div>
+      </div>
       <div id="empty-state" class="empty-state"><div class="empty-frame" aria-hidden="true"><span>01</span><span>02</span></div><h3>第一张画面，从这里开始</h3><p class="muted">填入连接和提示词，生成后可并排查看、评分和下载。</p></div>
       <div id="samples" class="sample-grid"></div>
     </section>

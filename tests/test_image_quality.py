@@ -3,6 +3,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import struct
 from pathlib import Path
@@ -10,12 +11,15 @@ import tempfile
 import unittest
 import zlib
 from unittest.mock import patch
+from urllib.parse import quote
 
+import httpcore
 import httpx
 from PIL import Image, PngImagePlugin
 from pydantic import ValidationError
 
 from features.image_quality import api, engine
+from shared import network
 from workbench import create_app
 
 
@@ -35,6 +39,23 @@ def payload(**overrides):
 
 def upstream_image(**overrides):
     return {"data": [{"b64_json": base64.b64encode(synthetic_png()).decode()}], **overrides}
+
+
+def gemini_response(*parts, reason="STOP", **overrides):
+    return {"candidates": [{"content": {"parts": list(parts)}, "finishReason": reason}], **overrides}
+
+
+def inline_image(raw=None):
+    return {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(raw or synthetic_png()).decode()}}
+
+
+def synthetic_jpeg(size=(24, 16)):
+    output = io.BytesIO()
+    exif = Image.Exif()
+    exif[0x010E] = "synthetic-private-description"
+    exif[0x0112] = 6
+    Image.new("RGB", size, (21, 93, 80)).save(output, "JPEG", exif=exif)
+    return output.getvalue()
 
 
 def png_chunks(raw):
@@ -65,17 +86,83 @@ class SettingsTests(unittest.TestCase):
 
     def test_rejects_invalid_or_sensitive_input(self):
         for override in [
-            {"model": "another-model"}, {"prompt": " \n"}, {"api_key": "bad\nkey"},
+            {"model": " "}, {"prompt": " \n"}, {"api_key": "bad\nkey"},
+            {"protocol": "other"}, {"model": "a" * 161}, {"model": "a\nb"},
+            {"decode_limits": {"max_megapixels": True}}, {"decode_limits": {"max_edge": 16385}},
+            {"decode_limits": {"max_megapixels": 41}}, {"decode_limits": {"max_image_mib": 161}},
+            {"decode_limits": {"max_image_mib": 0}}, {"decode_limits": {"other": 1}},
+            {"model": "sk-synthetic-credential"}, {"model": "prefix/synthetic-ephemeral-key"},
+            {"model": "https://example.test"}, {"url_mode": "guess"}, {"fetch_image_url": 1},
+            {"base_url": "https://example.test/../new"}, {"base_url": "https://example.test/%2e%2e"},
+            {"base_url": "https://example.test/{model}"}, {"base_url": "https://example.test\\bad"},
             {"base_url": "https://synthetic.example/?token=synthetic"},
             {"base_url": "file:///tmp/synthetic"}, {"base_url": "https://synthetic.example/#secret"},
             {"base_url": "https://" + "synthetic-user:synthetic-password@" + "example.test"},
             {"base_url": "https://synthetic.example:0"}, {"timeout_seconds": float("nan")},
             {"base_url": "http://[v1.synthetic]"},
-            {"size": "unbounded"}, {"quality": "auto"}, {"n": 9}, {"confirm_live": "yes"},
+            {"size": "unbounded"}, {"quality": "unknown"}, {"n": 9}, {"confirm_live": "yes"},
         ]:
             with self.subTest(field=next(iter(override))):
                 with self.assertRaises(ValidationError):
                     engine.GenerationInput(**payload(**override))
+
+    def test_native_routes_base_prefix_full_and_template(self):
+        root = "https://synthetic.example"
+        endpoint = "/models/synthetic-4.2:generateContent"
+        for supplied, expected in [
+            ("", "/v1beta" + endpoint), ("/", "/v1beta" + endpoint),
+            ("/v1/", "/v1" + endpoint), ("/proxy/v2/models", "/proxy/v2" + endpoint),
+            ("/v1beta" + endpoint + "/", "/v1beta" + endpoint),
+            ("/edge/models/{model}:generateContent", "/edge" + endpoint),
+        ]:
+            settings = engine.Settings(protocol="gemini", base_url=root + supplied, model="models/synthetic-4.2")
+            self.assertEqual(settings.endpoint, root + expected)
+            self.assertEqual(settings.model, "synthetic-4.2")
+        custom = engine.Settings(protocol="gemini", url_mode="exact", base_url=root + "/service/{model}/render/",
+                                 model="future-7")
+        self.assertEqual(custom.endpoint, root + "/service/future-7/render/")
+        self.assertEqual(engine.Settings(base_url=root + "/edge/create/", url_mode="exact").endpoint,
+                         root + "/edge/create/")
+        self.assertEqual(engine.Settings(protocol="gemini", base_url=root).model, "gemini-3.1-flash-image")
+        self.assertEqual(engine.Settings(model="relay/new-10:high", base_url=root).model, "relay/new-10:high")
+
+    def test_protocol_mismatch_path_injection_and_mixed_parameters_are_rejected(self):
+        for override in [
+            {"model": "models/../bad"}, {"model": "models/"}, {"model": "id:generateContent"},
+            {"model": "new%2fimage"}, {"model": "id?key=1"}, {"model": "id#fragment"},
+            {"base_url": "https://synthetic.example/v1/models/unselected:generateContent"},
+            {"base_url": "https://synthetic.example/v1/models/{model}:streamGenerateContent"},
+            {"base_url": "https://synthetic.example/{model}/{model}"}, {"url_mode": "exact"},
+            {"base_url": "https://synthetic.example/images/generations"},
+            {"protocol": "openai-images", "base_url": "https://synthetic.example/models/id:generateContent"},
+            {"size": "1024x1024"}, {"quality": "high"}, {"aspect_ratio": "99:1"}, {"image_size": "9K"},
+            {"protocol": "openai-images", "aspect_ratio": "16:9"},
+            {"protocol": "openai-images", "image_size": "4K"},
+        ]:
+            with self.subTest(field=next(iter(override))), self.assertRaises(ValidationError):
+                engine.GenerationInput(**payload(**{"protocol": "gemini", **override}))
+
+    def test_inspection_matches_protocol_and_selected_model(self):
+        config = {"protocol": "gemini", "base_url": "https://synthetic.example/v1beta",
+                  "aspect_ratio": "16:9", "image_size": "4K"}
+        settings = engine.Settings(**config, model="new-image")
+        result = engine.inspect_settings(settings)
+        self.assertEqual(result["endpoint_fingerprint"], engine.fingerprint(settings.endpoint))
+        self.assertNotEqual(result["endpoint_fingerprint"],
+                            engine.inspect_settings(engine.Settings(**config, model="other"))["endpoint_fingerprint"])
+        self.assertEqual((result["protocol"], result["model"], result["image_size"]), ("gemini", "new-image", "4K"))
+        for private in ("synthetic.example", "output_format", "quality", '"size"'):
+            self.assertNotIn(private, json.dumps(result))
+
+    def test_large_actual_sizes_and_decode_limits(self):
+        for size in [(3840, 2161), (5440, 3060), (5504, 3072), (6000, 4000), (11584, 1448)]:
+            engine.check_dimensions(size)
+        for size in [(12289, 10), (5000, 5001)]:
+            with self.assertRaisesRegex(engine.InvalidImage, "image_size_limit"):
+                engine.check_dimensions(size)
+        with self.assertRaisesRegex(engine.InvalidImage, "image_size_limit"):
+            engine.normalize_png(synthetic_jpeg(), "image/jpeg", engine.DecodeLimits(max_edge=20))
+        engine.check_dimensions((7680, 4320), engine.DecodeLimits(max_megapixels=40))
 
     def test_readonly_inspection_excludes_url_and_secrets(self):
         result = engine.inspect_settings(engine.Settings(base_url="https://synthetic.example/v1"))
@@ -170,6 +257,158 @@ class SettingsTests(unittest.TestCase):
 
 
 class GenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configurable_pixel_limits_report_observed_dimensions_without_resizing(self):
+        data = gemini_response(inline_image(synthetic_png((1300, 1000))))
+        def handler(request):
+            self.assertNotIn("decode_limits", json.loads(request.content))
+            return httpx.Response(200, json=data)
+
+        for limits, reason in [({"max_megapixels": 1}, "max_megapixels"), ({"max_edge": 1200}, "max_edge"), ({}, None)]:
+            body = engine.GenerationInput(**payload(protocol="gemini", decode_limits=limits))
+            report = await engine.generate(body, httpx.MockTransport(handler))
+            if reason:
+                self.assertEqual(report["error_code"], "image_size_limit")
+                self.assertEqual(report["diagnostics"]["exceeded_limit"], reason)
+                self.assertEqual(report["diagnostics"]["image_width"], 1300)
+                self.assertEqual(report["diagnostics"]["image_height"], 1000)
+                self.assertNotIn("image", report)
+            else:
+                self.assertEqual((report["image"]["width"], report["image"]["height"]), (1300, 1000))
+
+    async def test_inline_byte_limit_includes_allowance_for_base64(self):
+        body = engine.GenerationInput(**payload(decode_limits={"max_image_mib": 1}))
+        data = {"data": [{"b64_json": base64.b64encode(b"x" * (engine.MIB+1)).decode()}]}
+        report = await engine.generate(body, httpx.MockTransport(lambda _: httpx.Response(200, json=data)))
+        self.assertEqual(report["error_code"], "image_too_large")
+        self.assertGreater(report["settings"]["max_response_bytes"], len(json.dumps(data)))
+        self.assertGreater(engine.DEFAULT_LIMITS.response_bytes, 48 * engine.MIB)
+
+    async def test_automatic_size_and_explicitly_declared_jpeg(self):
+        result = {"output_format": "jpeg", "data": [{"b64_json": base64.b64encode(synthetic_jpeg()).decode()}]}
+        report = await engine.generate(engine.GenerationInput(**payload(size="auto", quality="max")),
+                                       httpx.MockTransport(lambda _: httpx.Response(200, json=result)))
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(report["image"]["upstream_mime_type"], "image/jpeg")
+        self.assertIsNone(report["size_matches"])
+
+    async def test_custom_images_route_and_upstream_metadata_are_independent(self):
+        body = engine.GenerationInput(**payload(base_url="https://synthetic.example/render",
+                                                 url_mode="exact", model="relay/future:1", size="3840x2160"))
+
+        def handler(request):
+            self.assertEqual(str(request.url), body.base_url)
+            self.assertEqual(json.loads(request.content)["model"], "relay/future:1")
+            self.assertEqual(json.loads(request.content)["size"], "3840x2160")
+            self.assertNotIn("x-goog-api-key", request.headers)
+            data = upstream_image(created=123, model="reported-1", size="3840x2160", quality="high",
+                                  output_format="png", background="opaque", taskIds=["private-task"],
+                                  unknown_private="ignored-field")
+            data["data"][0].update(height=2161, width=True, revised_prompt="private-rewrite",
+                                   url="https://unvisited.example/private")
+            return httpx.Response(200, json=data)
+
+        report = await engine.generate(body, httpx.MockTransport(handler))
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(report["returned_model"], "reported-1")
+        self.assertEqual(report["image_source"], "b64_json")
+        self.assertEqual(report["upstream"]["task_count"], 1)
+        self.assertEqual(report["upstream"]["size"], "3840x2160")
+        self.assertEqual(report["upstream"]["height"], 2161)
+        self.assertEqual(report["image"]["height"], 24)
+        self.assertFalse(report["size_matches"])
+        self.assertNotIn("width", report["upstream"])
+        self.assertIn("revised_prompt", report["upstream"]["image_fields"])
+        for forbidden in ("private-task", "private-rewrite", "unvisited.example", "unknown_private", "ignored-field"):
+            self.assertNotIn(forbidden, json.dumps(report))
+
+    async def test_gemini_wire_contract_jpeg_orientation_and_usage(self):
+        calls = []
+        body = engine.GenerationInput(**payload(protocol="gemini", model="models/next-4.1", aspect_ratio="16:9",
+                                               image_size="4K", fetch_image_url=True))
+        jpeg = synthetic_jpeg()
+        data = gemini_response({"thought": True, **inline_image()}, {"text": "synthetic-private-text"},
+            {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode()}},
+            modelVersion="reported-4.1", responseId="synthetic-trace",
+            usageMetadata={"promptTokenCount": 0, "candidatesTokenCount": 56, "totalTokenCount": True})
+
+        def handler(request):
+            calls.append(request.method)
+            self.assertEqual(request.url.path, "/v1/models/next-4.1:generateContent")
+            self.assertEqual(request.url.query, b"")
+            self.assertNotIn("authorization", request.headers)
+            self.assertEqual(request.headers["x-goog-api-key"], body.api_key.get_secret_value())
+            self.assertEqual(json.loads(request.content), {
+                "contents": [{"role": "user", "parts": [{"text": body.prompt}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"],
+                                     "imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}},
+            })
+            return httpx.Response(200, json=data)
+
+        report = await engine.generate(body, httpx.MockTransport(handler))
+        self.assertEqual(calls, ["POST"])
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(report["returned_model"], "reported-4.1")
+        self.assertEqual(report["request_id"], "synthetic-trace")
+        self.assertEqual(report["image_source"], "inlineData")
+        self.assertEqual(report["usage"], {"input_tokens": 0, "output_tokens": 56})
+        self.assertEqual(report["upstream"]["finish_reason"], "STOP")
+        self.assertEqual(report["upstream"]["part_fields"], ["text", "inlineData", "thought"])
+        self.assertEqual(report["image"]["upstream_mime_type"], "image/jpeg")
+        self.assertIsNone(report["size_matches"])
+        self.assertNotIn("synthetic-private-text", json.dumps(report))
+        clean = base64.b64decode(report["image"]["b64_json"])
+        self.assertNotIn(b"synthetic-private-description", clean)
+        with Image.open(io.BytesIO(clean)) as image:
+            self.assertEqual((image.format, image.size), ("PNG", (16, 24)))
+            self.assertFalse(image.getexif())
+
+    async def test_optional_image_config_and_gemini_model_fingerprint(self):
+        def handler(request):
+            generation = json.loads(request.content)["generationConfig"]
+            self.assertNotIn("imageConfig", generation)
+            inline = {"inline_data": {"mime_type": "image/png", "data": inline_image()["inlineData"]["data"]}}
+            return httpx.Response(200, json=gemini_response(inline, responseId=payload()["api_key"],
+                                                          modelVersion=payload()["api_key"]))
+
+        fingerprints = []
+        for model in ("id-1", "id-2", "models/id-1"):
+            body = engine.GenerationInput(**payload(protocol="gemini", model=model))
+            report = await engine.generate(body, httpx.MockTransport(handler))
+            self.assertEqual(report["status"], "success")
+            self.assertIsNone(report["returned_model"])
+            self.assertIsNone(report["request_id"])
+            self.assertIsNone(report["usage"])
+            fingerprints.append(report["request_fingerprint"])
+        self.assertNotEqual(fingerprints[0], fingerprints[1])
+        self.assertEqual(fingerprints[0], fingerprints[2])
+
+    async def test_gemini_non_image_filtering_and_structural_errors(self):
+        cases = [
+            ({"promptFeedback": {"blockReason": "SAFETY"}}, "generation_blocked"),
+            (gemini_response(inline_image(), reason="IMAGE_SAFETY"), "generation_blocked"),
+            (gemini_response(inline_image(), reason="MAX_TOKENS"), "generation_incomplete"),
+            (gemini_response(inline_image(), reason="NO_IMAGE"), "missing_image"),
+            (gemini_response({"text": "only text"}), "missing_image"),
+            (gemini_response({"thought": True, **inline_image()}), "missing_image"),
+            (gemini_response(inline_image(), inline_image()), "missing_image"),
+            (gemini_response({"inlineData": None}), "invalid_response"),
+            (gemini_response({"inlineData": {"mimeType": "text/plain"}}), "unexpected_image_format"),
+            (gemini_response({"inlineData": {**inline_image()["inlineData"], "mimeType": "image/jpeg"}}),
+             "unexpected_image_format"),
+            (gemini_response({"inlineData": {"data": "???", "mimeType": "image/png"}}), "invalid_image"),
+            ({"error": {"message": "private-message"}}, "upstream_error"),
+            ({"candidates": []}, "missing_image"),
+        ]
+        for response, expected in cases:
+            with self.subTest(error=expected):
+                body = engine.GenerationInput(**payload(protocol="gemini"))
+                report = await engine.generate(body, httpx.MockTransport(lambda _: httpx.Response(200, json=response)))
+                self.assertEqual(report["error_code"], expected)
+                self.assertEqual(report["http_status"], 200)
+                self.assertEqual(report["status"], "failed")
+                self.assertNotIn("image", report)
+                self.assertNotIn("private-message", json.dumps(report))
+
     async def test_nonpixel_idat_payload_is_removed_from_download(self):
         marker = b"synthetic-hidden-private-text"
         for inside_stream in (False, True):
@@ -257,9 +496,9 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["error_code"], "timeout_result_unknown")
 
     async def test_response_limit_and_connection_failure(self):
-        with patch.object(engine, "MAX_RESPONSE_BYTES", 8):
-            report = await engine.generate(engine.GenerationInput(**payload()), httpx.MockTransport(
-                lambda _: httpx.Response(200, content=b"x" * 9)))
+        body = engine.GenerationInput(**payload(decode_limits={"max_image_mib": 1}))
+        report = await engine.generate(body, httpx.MockTransport(
+            lambda _: httpx.Response(200, content=b"x" * (body.decode_limits.response_bytes + 1))))
         self.assertEqual(report["error_code"], "response_too_large")
         def unavailable(request):
             raise httpx.ConnectError("synthetic-ephemeral-key", request=request)
@@ -270,6 +509,122 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_confirmation_means_no_transport(self):
         with self.assertRaises(ValueError):
             await engine.generate(engine.GenerationInput(**payload(confirm_live=False)))
+
+
+class ImageLinkTests(unittest.IsolatedAsyncioTestCase):
+    link = "https://media.example/synthetic/file?signature=synthetic-private-signed"
+
+    async def test_each_protocol_reads_one_image_only_with_permission(self):
+        for protocol, source, mime, content in [("openai-images", "url", "image/png", synthetic_png()),
+                                                ("gemini", "fileData", "image/jpeg", synthetic_jpeg())]:
+            for allow in (False, True):
+                with self.subTest(protocol=protocol, allow=allow):
+                    calls = []
+                    body = engine.GenerationInput(**payload(protocol=protocol, fetch_image_url=allow))
+
+                    def handler(request):
+                        calls.append(request.method)
+                        if request.method == "POST":
+                            result = ({"data": [{"url": self.link}]} if source == "url" else
+                                      gemini_response({"fileData": {"fileUri": self.link, "mimeType": mime}}))
+                            return httpx.Response(200, json=result, headers={"set-cookie": "test=secret; Domain=.example"})
+                        self.assertEqual(str(request.url), self.link)
+                        for name in ("authorization", "x-goog-api-key", "cookie", "referer", "proxy-authorization"):
+                            self.assertNotIn(name, request.headers)
+                        self.assertEqual(request.content, b"")
+                        return httpx.Response(200, content=content, headers={"Content-Type": mime})
+
+                    with self.assertNoLogs("httpx", level=logging.DEBUG), self.assertLogs("image_quality.progress") as logs:
+                        report = await engine.generate(body, httpx.MockTransport(handler))
+                    for secret in (body.prompt, body.api_key.get_secret_value(), body.base_url,
+                                   "synthetic-private-signed", "media.example"):
+                        self.assertNotIn(secret, json.dumps(report) + str(logs.output))
+                    self.assertEqual(report["image_source"], source)
+                    if not allow:
+                        self.assertEqual(calls, ["POST"])
+                        self.assertEqual(report["error_code"], "image_url_only")
+                        self.assertNotIn("image", report)
+                    else:
+                        self.assertEqual(calls, ["POST", "GET"])
+                        self.assertEqual(report["status"], "success")
+                        self.assertEqual(report["diagnostics"]["media_received_bytes"], len(content))
+                        self.assertEqual(report["image"]["upstream_mime_type"], mime)
+                        self.assertEqual(report["image"]["mime_type"], "image/png")
+
+    async def test_no_retries_redirects_wrong_media_or_oversized_downloads(self):
+        for status, mime, data, expected in [
+            (302, "image/png", b"", "image_download_failed"), (403, "image/png", b"", "image_download_failed"),
+            (200, "text/html", b"<html>", "unexpected_image_format"),
+            (200, "image/jpeg", synthetic_png(), "unexpected_image_format"),
+            (200, "image/png", b"wrong-format", "unexpected_image_format"),
+            (200, "image/png", b"x"*(engine.MIB+1), "image_download_too_large"),
+        ]:
+            calls = []
+            def handler(request):
+                calls.append(request.method)
+                if request.method == "POST":
+                    return httpx.Response(200, json=gemini_response({"file_data": {"file_uri": self.link}}))
+                return httpx.Response(status, content=data, headers={"Content-Type": mime, "Location": self.link})
+
+            with self.subTest(error=expected):
+                body = engine.GenerationInput(**payload(protocol="gemini", fetch_image_url=True,
+                                                         decode_limits={"max_image_mib": 1}))
+                report = await engine.generate(body, httpx.MockTransport(handler))
+                self.assertEqual(calls, ["POST", "GET"])
+                self.assertEqual(report["error_code"], expected)
+                self.assertEqual(report["diagnostics"]["media_http_status"], status)
+                self.assertEqual(report["http_status"], 200)
+                self.assertNotIn("image", report)
+                self.assertNotIn("media.example", json.dumps(report))
+
+    async def test_rejects_private_or_echoed_links_before_get(self):
+        body = engine.GenerationInput(**payload(fetch_image_url=True))
+        for url in ("http://media.example/file", "https://localhost/file", "https://127.0.0.1/file",
+                    "https://[::1]/file", "https://10.0.0.1/file", "https://media.example:8080/path",
+                    "https://user@media.example/file", "https://media.example/#fragment", "file:///etc",
+                    self.link + "&q=" + quote(quote(body.prompt)), self.link + "&q=" + body.api_key.get_secret_value()):
+            calls = []
+            def handler(request):
+                calls.append(request.method)
+                return httpx.Response(200, json={"data": [{"url": url}]})
+
+            report = await engine.generate(body, httpx.MockTransport(handler))
+            self.assertEqual(calls, ["POST"])
+            self.assertEqual(report["error_code"], "image_url_rejected")
+            self.assertNotIn(url, json.dumps(report))
+
+    async def test_private_dns_cannot_inherit_endpoint_allowlist(self):
+        rows = [(None, None, None, None, (ip, 443)) for ip in ("8.8.8.8", "127.0.0.1")]
+        with patch.dict(os.environ, {"PLATFORM_EGRESS_ALLOWLIST": "media.example"}), \
+                patch.object(network.socket, "getaddrinfo", return_value=rows), \
+                patch.object(network.AutoBackend, "connect_tcp", side_effect=AssertionError("connection attempted")):
+            self.assertTrue(network.permitted("media.example", "127.0.0.1"))
+            transport = network.guarded_transport(public_only=True)
+            async with transport:
+                with self.assertRaises(httpx.ConnectError) as caught:
+                    await transport.handle_async_request(httpx.Request("GET", self.link))
+                self.assertTrue(network.socket_egress_denied(caught.exception))
+
+    async def test_timeout_connection_failure_and_denied_dns_do_not_repeat_post(self):
+        for exc, expected in [
+            (httpx.ReadTimeout("private"), "image_download_timeout"),
+            (httpx.ConnectError("private"), "image_download_failed"),
+            (network.SocketEgressDenied("private"), "image_url_rejected"),
+        ]:
+            calls = []
+            def handler(request):
+                calls.append(request.method)
+                if request.method == "POST":
+                    return httpx.Response(200, json={"data": [{"url": self.link}]})
+                if isinstance(exc, httpcore.ConnectError):
+                    raise httpx.ConnectError("denied") from exc
+                raise exc
+
+            report = await engine.generate(engine.GenerationInput(**payload(fetch_image_url=True)),
+                                           httpx.MockTransport(handler))
+            self.assertEqual(calls, ["POST", "GET"])
+            self.assertEqual(report["error_code"], expected)
+            self.assertNotIn("private", json.dumps(report))
 
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
@@ -289,10 +644,35 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get(url)).status_code, 200)
 
     async def test_validation_and_confirmation_never_echo_key(self):
-        for body, status in [(payload(confirm_live=False), 400), (payload(model="invalid"), 422)]:
+        for body, status in [(payload(confirm_live=False), 400), (payload(model="invalid model"), 422),
+                             (payload(protocol="gemini", fetch_image_url=True, confirm_live=False), 400),
+                             (payload(protocol="gemini", model="bad/route"), 422)]:
             response = await self.client.post("/image-quality/api/generate", json=body)
             self.assertEqual(response.status_code, status)
             self.assertNotIn(body["api_key"], response.text)
+            self.assertNotIn(body["prompt"], response.text)
+
+    async def test_options_and_custom_generation_without_discovery(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.method)
+            return httpx.Response(200, json=gemini_response(inline_image()))
+
+        api.app.state.upstream_transport = httpx.MockTransport(handler)
+        options = (await self.client.get("/image-quality/api/options")).json()
+        self.assertIn("gpt-image-2", options["models"]["openai-images"])
+        self.assertIn("gemini-3.1-flash-image", options["models"]["gemini"])
+        self.assertIn("4K", options["image_sizes"])
+        self.assertIn("16:9", options["aspect_ratios"])
+        config = payload(protocol="gemini", model="future-2029-novel")
+        path = "/image-quality/api/generate"
+        self.assertEqual((await self.client.post(path, json={**config, "confirm_live": False})).status_code, 400)
+        self.assertEqual(calls, [])
+        response = await self.client.post(path, json=config)
+        self.assertEqual(calls, ["POST"])
+        self.assertEqual(response.json()["settings"]["model"], config["model"])
+        self.assertEqual(response.json()["status"], "success")
 
     async def test_actual_api_response_and_no_persistence(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PLATFORM_DATA_DIR": tmp}):

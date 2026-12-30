@@ -98,6 +98,9 @@ def main():
             features = json.loads(get("/api/platform"))["features"]
             assert any(item["id"] == "image-quality" for item in features)
             assert b"image-form" in get("/image-quality/")
+            choices = json.loads(get("/image-quality/api/options"))
+            assert all(choices["models"][key] for key in ("openai-images", "gemini"))
+            assert "16:9" in choices["aspect_ratios"] and "4K" in choices["image_sizes"]
             if mode == "all":
                 assert any(item["id"] == "fullblood" for item in features)
                 assert b'id="patrol"' in get("/fullblood/")

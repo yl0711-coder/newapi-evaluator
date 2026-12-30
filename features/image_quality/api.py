@@ -5,7 +5,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .engine import GenerationInput, generate
+from .engine import DEFAULT_LIMITS, GenerationInput, generate
+from .protocols import ASPECT_RATIOS, IMAGE_SIZES, MODELS
 
 WEB_DIR = Path(__file__).parent / "web"
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -14,6 +15,13 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 @app.get("/")
 async def index():
     return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/api/options")
+async def options():
+    """Static suggestions only. No credentials, model discovery or network probes."""
+    return {"models": MODELS, "aspect_ratios": ASPECT_RATIOS, "image_sizes": IMAGE_SIZES,
+            "decode_limits": DEFAULT_LIMITS.model_dump()}
 
 
 async def wait_for_disconnect(request, finished):

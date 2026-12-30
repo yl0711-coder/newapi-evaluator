@@ -28,10 +28,15 @@ def socket_egress_denied(exc):
     return False
 
 
-def permitted(host, address):
+def public_address(address):
     ip = ipaddress.ip_address(address)
-    if ip.is_global and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified:
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified
+
+
+def permitted(host, address):
+    if public_address(address):
         return True
+    ip = ipaddress.ip_address(address)
     for entry in os.getenv("PLATFORM_EGRESS_ALLOWLIST", "").split(","):
         entry = entry.strip()
         if not entry:
@@ -47,6 +52,10 @@ def permitted(host, address):
 
 
 class PublicNetwork(AutoBackend):
+    def __init__(self, *, public_only=False):
+        super().__init__()
+        self.public_only = public_only
+
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         started = time.monotonic()
         try:
@@ -57,7 +66,9 @@ class PublicNetwork(AutoBackend):
         except socket.gaierror as exc:
             raise httpcore.ConnectError("上游域名无法解析") from exc
         addresses = list(dict.fromkeys(item[4][0] for item in resolved))
-        if not addresses or any(not permitted(host, value) for value in addresses):
+        # Server-selected media URLs cannot inherit a private API allowlist.
+        allowed = public_address if self.public_only else lambda address: permitted(host, address)
+        if not addresses or not all(allowed(value) for value in addresses):
             raise SocketEgressDenied("内网或保留地址不在部署者设置的访问白名单中")
         last_error = None
         for address in addresses:
@@ -69,9 +80,9 @@ class PublicNetwork(AutoBackend):
         raise last_error
 
 
-def guarded_transport(*, limits=None):
+def guarded_transport(*, limits=None, public_only=False):
     options = {"limits": limits} if limits is not None else {}
     transport = httpx.AsyncHTTPTransport(trust_env=False, retries=0, **options)
     # httpx 0.28.1 / httpcore 1.0.9 are pinned; only the socket backend is replaced.
-    transport._pool._network_backend = PublicNetwork()
+    transport._pool._network_backend = PublicNetwork(public_only=public_only)
     return transport

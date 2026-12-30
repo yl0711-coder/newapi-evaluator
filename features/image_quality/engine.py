@@ -12,19 +12,24 @@ import time
 import uuid
 import warnings
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, urlunsplit
+from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
-from PIL import Image, PngImagePlugin, UnidentifiedImageError
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
-from typing import Literal
+from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from shared.network import guarded_transport
+from .media import PRIVATE_HTTP, download_image
+from .protocols import (ASPECT_RATIOS, IMAGE_SIZES, MODELS, InvalidImage, endpoint_url,
+                        gemini_image, model_id, openai_image, request_parts, upstream_evidence)
 
-MODEL = "gpt-image-2"
-MAX_RESPONSE_BYTES = 48 * 1024 * 1024
-MAX_PIXELS = 8_294_400
+MIB = 1024 * 1024
+# Network waits overlap across channels. Bound simultaneous full-resolution pixel
+# buffers even if a browser disconnects while its worker is finishing a decode.
+IMAGE_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="image-quality")
 BOUNDARY = "图片、返回模型名和请求编号只能作为响应证据，不能独立证明上游模型身份。"
 PROGRESS = logging.getLogger("image_quality.progress")
 PROGRESS.setLevel(logging.INFO)
@@ -82,48 +87,68 @@ class JSONBoundary:
         return False
 
 
-def endpoint_url(value: str) -> str:
-    try:
-        parts = urlsplit(value.strip())
-        port = parts.port
-    except ValueError:
-        raise ValueError("Base URL 格式无效") from None
-    if (parts.scheme not in {"http", "https"} or not parts.hostname
-            or parts.username is not None or parts.password is not None
-            or parts.query or parts.fragment or any(char.isspace() for char in value)):
-        raise ValueError("Base URL 仅接受 HTTP(S) 地址，不含凭据、查询参数或片段")
-    if port == 0:
-        raise ValueError("端口必须在 1 至 65535 之间")
-    path = parts.path.rstrip("/")
-    if not path:
-        path = "/v1"
-    if not path.endswith("/images/generations"):
-        path += "/images/generations"
-    try:
-        return str(httpx.URL(urlunsplit((parts.scheme, parts.netloc, path, "", ""))))
-    except httpx.InvalidURL:
-        raise ValueError("Base URL 主机或路径格式无效") from None
+class DecodeLimits(BaseModel):
+    """Local safety budget independent of a provider's size or resolution label."""
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    max_megapixels: int = Field(default=25, ge=1, le=40)
+    max_edge: int = Field(default=12288, ge=1, le=16384)
+    max_image_mib: int = Field(default=96, ge=1, le=160)
+
+    @property
+    def image_bytes(self):
+        return self.max_image_mib * MIB
+
+    @property
+    def response_bytes(self):
+        # Base64 expands every 3 input bytes to 4. Reserve 2 MiB for the envelope.
+        return 4 * ((self.image_bytes + 2) // 3) + 2 * MIB
+
+
+DEFAULT_LIMITS = DecodeLimits()
 
 
 class Settings(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    protocol: Literal["openai-images", "gemini"] = "openai-images"
     base_url: str = Field(min_length=1, max_length=2048)
-    model: Literal["gpt-image-2"] = MODEL
-    size: Literal["1024x1024", "1024x1536", "1536x1024"] = "1024x1536"
-    quality: Literal["low", "medium", "high"] = "high"
+    url_mode: Literal["auto", "exact"] = "auto"
+    model: str = Field(default_factory=lambda fields: MODELS[fields["protocol"]][0], max_length=167)
+    size: Literal["1024x1024", "1024x1536", "1536x1024", "3840x2160", "2160x3840", "auto"] | None = None
+    quality: Literal["low", "medium", "high", "xhigh", "max", "auto"] | None = None
+    aspect_ratio: str | None = None
+    image_size: str | None = None
+    decode_limits: DecodeLimits = DEFAULT_LIMITS
     timeout_seconds: float = Field(default=600, ge=1, le=600, allow_inf_nan=False)
 
-    @field_validator("base_url")
-    @classmethod
-    def valid_url(cls, value):
-        endpoint_url(value)
-        return value.strip()
+    @property
+    def endpoint(self):
+        return endpoint_url(self.base_url, self.protocol, self.model, self.url_mode)
+
+    @model_validator(mode="after")
+    def validate_settings(self):
+        self.model = model_id(self.model, self.protocol)
+        if self.protocol == "openai-images":
+            if self.aspect_ratio is not None or self.image_size is not None:
+                raise ValueError("GPT Images 请使用尺寸和质量参数")
+            self.size = self.size or "1024x1536"
+            self.quality = self.quality or "high"
+        else:
+            if self.size is not None or self.quality is not None:
+                raise ValueError("Gemini 请使用宽高比和分辨率参数")
+            if self.aspect_ratio is not None and self.aspect_ratio not in ASPECT_RATIOS:
+                raise ValueError("请选择支持的宽高比")
+            if self.image_size is not None and self.image_size not in IMAGE_SIZES:
+                raise ValueError("请选择支持的分辨率")
+        # Validate the same URL used for inspection and sending, before any request.
+        _ = self.endpoint
+        return self
 
 
 class GenerationInput(Settings):
     api_key: SecretStr
     prompt: str = Field(min_length=1, max_length=16000)
     confirm_live: bool = Field(default=False, strict=True)
+    fetch_image_url: bool = Field(default=False, strict=True)
 
     @field_validator("api_key")
     @classmethod
@@ -136,9 +161,17 @@ class GenerationInput(Settings):
     @field_validator("prompt")
     @classmethod
     def valid_prompt(cls, value):
-        if not value.strip():
+        if not value.strip() or re.search(r"[\ud800-\udfff]", value):
             raise ValueError("提示词不能为空")
         return value
+
+    @model_validator(mode="after")
+    def validate_public_fields(self):
+        key = self.api_key.get_secret_value()
+        if (self.model in (key, self.prompt) or (len(key) >= 4 and (key in self.model or key in self.base_url))
+                or (len(self.prompt) >= 8 and self.prompt in self.model and self.model not in MODELS[self.protocol])):
+            raise ValueError("请检查模型 ID 和接口地址，不要填入密钥或提示词")
+        return self
 
 
 def fingerprint(value) -> str:
@@ -147,20 +180,25 @@ def fingerprint(value) -> str:
 
 
 def inspect_settings(settings: Settings) -> dict:
-    endpoint = endpoint_url(settings.base_url)
-    return {
-        "model": MODEL, "protocol": "openai-images",
+    endpoint = settings.endpoint
+    result = {
+        "model": settings.model, "protocol": settings.protocol, "url_mode": settings.url_mode,
         "host_alias": "host-" + fingerprint(urlsplit(endpoint).hostname)[:12],
         "endpoint_fingerprint": fingerprint(endpoint),
-        "size": settings.size, "quality": settings.quality,
         "timeout_seconds": settings.timeout_seconds,
-        "output_format": "png", "n": 1,
+        "decode_limits": settings.decode_limits.model_dump(),
+        "max_response_bytes": settings.decode_limits.response_bytes,
     }
+    if settings.protocol == "gemini":
+        result.update(aspect_ratio=settings.aspect_ratio, image_size=settings.image_size)
+    else:
+        result.update(size=settings.size, quality=settings.quality, output_format="png", n=1)
+    return result
 
 
 def safe_identifier(value, secrets):
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value)
-            or re.search(r"(?i)(sk-|bearer|password|api[_-]?key|secret|token)", value)
+            or re.search(r"(?i)(sk-|AIza|bearer|password|api[_-]?key|secret|token)", value)
             or any(secret and secret in value for secret in secrets)):
         return None
     return value
@@ -183,8 +221,12 @@ def safe_usage(value):
     return result or None
 
 
-class InvalidImage(ValueError):
-    pass
+def gemini_usage(value):
+    if not isinstance(value, dict):
+        return None
+    return safe_usage({"input_tokens": value.get("promptTokenCount"),
+                       "output_tokens": value.get("candidatesTokenCount"),
+                       "total_tokens": value.get("totalTokenCount")})
 
 
 def prepare_png(raw: bytes):
@@ -238,28 +280,58 @@ def prepare_png(raw: bytes):
     raise InvalidImage("invalid_image")
 
 
-def normalize_png(encoded):
-    if not isinstance(encoded, str) or len(encoded) > MAX_RESPONSE_BYTES:
+class ImageSizeLimit(InvalidImage):
+    def __init__(self, width, height, reason):
+        super().__init__("image_size_limit")
+        self.width, self.height, self.reason = width, height, reason
+
+
+def check_dimensions(size, limits=DEFAULT_LIMITS):
+    width, height = size
+    if width <= 0 or height <= 0:
+        raise InvalidImage("invalid_image")
+    if max(size) > limits.max_edge:
+        raise ImageSizeLimit(width, height, "max_edge")
+    if width * height > limits.max_megapixels * 1_000_000:
+        raise ImageSizeLimit(width, height, "max_megapixels")
+
+
+def normalize_png(encoded, media_type="image/png", limits=DEFAULT_LIMITS):
+    """Return a clean PNG. Gemini can also deliver a JPEG by default."""
+    if not isinstance(encoded, (str, bytes)):
         raise InvalidImage("missing_image")
+    if len(encoded) > limits.response_bytes:
+        raise InvalidImage("response_too_large")
     try:
-        raw = base64.b64decode(encoded, validate=True)
-        prepared, colour_info = prepare_png(raw)
+        raw = encoded if isinstance(encoded, bytes) else base64.b64decode(encoded, validate=True)
+        if len(raw) > limits.image_bytes:
+            raise InvalidImage("image_too_large")
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(prepared)) as original:
-                if original.format != "PNG":
+            if media_type == "image/jpeg":
+                if not raw.startswith(b"\xff\xd8\xff"):
                     raise InvalidImage("unexpected_image_format")
+                with Image.open(io.BytesIO(raw), formats=["JPEG"]) as original:
+                    check_dimensions(original.size, limits)
+                    if original.mode not in {"L", "RGB"} or original.info.get("icc_profile"):
+                        raise InvalidImage("unsupported_jpeg_features")
+                    clean = ImageOps.exif_transpose(original)
+                    clean.info.clear()
+                    output = io.BytesIO()
+                    clean.save(output, format="PNG")
+                    return output.getvalue(), clean.width, clean.height, hashlib.sha256(raw).hexdigest()
+            prepared, colour_info = prepare_png(raw)
+            with Image.open(io.BytesIO(prepared), formats=["PNG"]) as original:
                 width, height = original.size
-                if width <= 0 or height <= 0 or width * height > MAX_PIXELS or max(width, height) > 3840:
-                    raise InvalidImage("image_size_limit")
+                check_dimensions(original.size, limits)
                 original.verify()
-            with Image.open(io.BytesIO(prepared)) as original:
+            with Image.open(io.BytesIO(prepared), formats=["PNG"]) as original:
                 original.load()
                 if original.mode not in {"1", "L", "LA", "RGB", "RGBA", "P", "I;16"}:
                     raise InvalidImage("unsupported_png_features")
                 # Rebuild pixels so IDAT tails and unused palette entries cannot carry text.
-                pixels = original if original.mode == "I;16" else original.convert("RGBA")
-                clean = Image.frombytes(pixels.mode, pixels.size, pixels.tobytes())
+                clean = original.copy() if original.mode == "I;16" else original.convert("RGBA")
+                clean.info.clear()
                 options = {}
                 if original.mode == "I;16" and "transparency" in original.info:
                     options["transparency"] = original.info["transparency"]
@@ -268,29 +340,43 @@ def normalize_png(encoded):
         return output.getvalue(), width, height, hashlib.sha256(raw).hexdigest()
     except InvalidImage:
         raise
-    except (ValueError, OSError, SyntaxError, UnidentifiedImageError,
+    except (ValueError, OSError, SyntaxError, struct.error, UnidentifiedImageError,
             Image.DecompressionBombWarning, Image.DecompressionBombError):
         raise InvalidImage("invalid_image") from None
+
+
+def image_result(encoded, image_type, limits):
+    image, width, height, raw_hash = normalize_png(encoded, image_type, limits)
+    return {
+        "mime_type": "image/png", "upstream_mime_type": image_type,
+        "width": width, "height": height,
+        "bytes": len(image), "sha256": hashlib.sha256(image).hexdigest(),
+        "upstream_image_sha256": raw_hash, "metadata_removed": True,
+        "b64_json": base64.b64encode(image).decode(),
+    }
 
 
 async def generate(body: GenerationInput, transport=None) -> dict:
     if not body.confirm_live:
         raise ValueError("live_confirmation_required")
-    payload = {"model": MODEL, "prompt": body.prompt, "n": 1, "size": body.size,
-               "quality": body.quality, "output_format": "png"}
+    secret = body.api_key.get_secret_value()
+    headers, payload = request_parts(body, secret)
+    gemini = body.protocol == "gemini"
+    # Gemini carries the model in the URL. Keep the legacy Images fingerprint stable.
+    identity = {"protocol": body.protocol, "model": body.model, "payload": payload} if gemini else payload
     report = {
         "schema_version": 1, "sample_id": uuid.uuid4().hex,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
-        "settings": inspect_settings(body), "request_fingerprint": fingerprint(payload),
+        "settings": inspect_settings(body), "request_fingerprint": fingerprint(identity),
         "status": "failed", "http_status": None, "returned_model": None,
         "request_id": None, "usage": None, "upstream_seconds": None,
+        "image_source": None, "upstream": None,
         "total_seconds": None, "error_code": None, "boundary": BOUNDARY,
         "diagnostics": {"phase": "requesting", "received_bytes": 0,
                         "headers_seconds": None, "first_byte_seconds": None,
                         "content_type": None, "response_completion": None},
     }
     started = time.monotonic()
-    secret = body.api_key.get_secret_value()
     secrets = (secret, body.prompt, body.base_url)
     diagnostics = report["diagnostics"]
 
@@ -308,12 +394,11 @@ async def generate(body: GenerationInput, transport=None) -> dict:
 
     progress("started")
 
-    async def send():
+    async def receive():
         timeout = httpx.Timeout(body.timeout_seconds, connect=min(20, body.timeout_seconds))
         async with httpx.AsyncClient(transport=transport or guarded_transport(),
                                      trust_env=False, follow_redirects=False, timeout=timeout) as client:
-            async with client.stream("POST", endpoint_url(body.base_url), json=payload,
-                                     headers={"Authorization": "Bearer " + secret}) as response:
+            async with client.stream("POST", body.endpoint, json=payload, headers=headers) as response:
                 report["http_status"] = response.status_code
                 report["request_id"] = safe_identifier(response.headers.get("x-request-id"), secrets)
                 diagnostics["phase"] = "receiving_body"
@@ -336,7 +421,7 @@ async def generate(body: GenerationInput, transport=None) -> dict:
                 boundary = JSONBoundary()
                 logged_bytes = 0
                 async for chunk in response.aiter_bytes():
-                    if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                    if len(content) + len(chunk) > body.decode_limits.response_bytes:
                         raise InvalidImage("response_too_large")
                     content.extend(chunk)
                     diagnostics["received_bytes"] = len(content)
@@ -355,39 +440,55 @@ async def generate(body: GenerationInput, transport=None) -> dict:
                 diagnostics["phase"] = "validating_json"
                 progress("body_received")
                 try:
-                    data = json.loads(content)
-                except (ValueError, UnicodeError):
+                    data = await asyncio.to_thread(json.loads, content)
+                except (ValueError, UnicodeError, RecursionError):
                     raise InvalidImage("invalid_json") from None
                 if not isinstance(data, dict):
                     raise InvalidImage("invalid_response")
-                report["returned_model"] = safe_identifier(data.get("model"), secrets)
-                report["usage"] = safe_usage(data.get("usage"))
+                report["upstream"] = upstream_evidence(data, gemini)
+                if gemini:
+                    report["returned_model"] = safe_identifier(data.get("modelVersion"), secrets)
+                    report["request_id"] = safe_identifier(data.get("responseId"), secrets) or report["request_id"]
+                    report["usage"] = gemini_usage(data.get("usageMetadata"))
+                else:
+                    report["returned_model"] = safe_identifier(data.get("model"), secrets)
+                    report["usage"] = safe_usage(data.get("usage"))
                 if data.get("error"):
                     raise InvalidImage("upstream_error")
-                images = data.get("data")
-                if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
-                    raise InvalidImage("missing_image")
-                if not images[0].get("b64_json") and images[0].get("url"):
-                    raise InvalidImage("image_url_only")
-                diagnostics["phase"] = "processing_image"
-                progress("image_processing")
-                image, width, height, raw_hash = await asyncio.to_thread(normalize_png, images[0].get("b64_json"))
-                report["image"] = {
-                    "mime_type": "image/png", "width": width, "height": height,
-                    "bytes": len(image), "sha256": hashlib.sha256(image).hexdigest(),
-                    "upstream_image_sha256": raw_hash, "metadata_removed": True,
-                    "b64_json": base64.b64encode(image).decode(),
-                }
-                report["size_matches"] = f"{width}x{height}" == body.size
-                diagnostics["phase"] = "closing_response"
+                return gemini_image(data) if gemini else openai_image(data)
+
+    async def send():
+        source = await receive()
+        if source is None:
+            return
+        report["image_source"] = source.kind
+        if source.is_link:
+            encoded, image_type = await download_image(source, body, diagnostics, transport)
+        else:
+            encoded, image_type = source.value, source.mime_type
+        diagnostics["phase"] = "processing_image"
+        progress("image_processing")
+        image = await asyncio.get_running_loop().run_in_executor(
+            IMAGE_WORKERS, image_result, encoded, image_type, body.decode_limits)
+        report["image"] = image
+        actual = f"{image['width']}x{image['height']}"
+        report["size_matches"] = None if gemini or body.size == "auto" else actual == body.size
         report["status"] = "success"
         diagnostics["phase"] = "completed"
+
+    token = PRIVATE_HTTP.set(True)
     try:
         await asyncio.wait_for(send(), timeout=body.timeout_seconds)
     except (asyncio.TimeoutError, httpx.TimeoutException):
-        report["error_code"] = "timeout_result_unknown"
+        report["error_code"] = ("image_download_timeout" if diagnostics["phase"] == "fetching_image"
+                                else "timeout_result_unknown")
+    except httpx.RemoteProtocolError:
+        report["error_code"] = "incomplete_response" if diagnostics["received_bytes"] else "connection_failed"
     except httpx.RequestError:
         report["error_code"] = "connection_failed"
+    except ImageSizeLimit as exc:
+        report["error_code"] = str(exc)
+        diagnostics.update(image_width=exc.width, image_height=exc.height, exceeded_limit=exc.reason)
     except InvalidImage as exc:
         report["error_code"] = str(exc)
     except asyncio.CancelledError:
@@ -398,6 +499,7 @@ async def generate(body: GenerationInput, transport=None) -> dict:
         report["error_code"] = "internal_error"
         raise
     finally:
+        PRIVATE_HTTP.reset(token)
         report["total_seconds"] = round(time.monotonic() - started, 3)
         report["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
         progress("finished", terminal=True)

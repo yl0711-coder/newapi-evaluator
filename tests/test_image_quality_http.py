@@ -41,6 +41,7 @@ class HTTPReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.peer_closed = asyncio.Event()
         self.mode = 'chunked'
         self.payload = FIXTURE
+        self.observations = []
         self.guard = patch.dict(os.environ, {'PLATFORM_EGRESS_ALLOWLIST':'127.0.0.1'})
         self.guard.start()
         self.server = await asyncio.start_server(self.handle, '127.0.0.1', 0)
@@ -62,7 +63,14 @@ class HTTPReceiptTests(unittest.IsolatedAsyncioTestCase):
             request = await reader.readuntil(b'\r\n\r\n')
             headers = {key.lower():value.strip() for line in request.split(b'\r\n')[1:]
                        if b':' in line for key,value in [line.split(b':',1)]}
-            await reader.readexactly(int(headers.get(b'content-length', b'0')))
+            wire = json.loads(await reader.readexactly(int(headers.get(b'content-length', b'0'))))
+            self.observations.append({
+                'route': request.split(b'\r\n', 1)[0],
+                'bearer': b'authorization' in headers,
+                'google_key': headers.get(b'x-goog-api-key') == b'synthetic-receipt-key',
+                'fields': sorted(wire),
+                'image_config': wire.get('generationConfig', {}).get('imageConfig'),
+            })
             status = b'401 Unauthorized' if self.mode == 'http_error' else b'200 OK'
             content_type = b'text/event-stream' if self.mode == 'sse' else b'application/json'
             writer.write(b'HTTP/1.1 ' + status + b'\r\nContent-Type: ' + content_type +
@@ -77,6 +85,8 @@ class HTTPReceiptTests(unittest.IsolatedAsyncioTestCase):
                 await writer.drain()
                 await asyncio.sleep(0)
             self.body_sent.set()
+            if self.mode == 'interrupted':
+                return
             await reader.read()
             self.peer_closed.set()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -102,6 +112,30 @@ class HTTPReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['diagnostics']['response_completion'], 'json_complete')
         self.assertEqual(report['diagnostics']['received_bytes'], len(FIXTURE))
         await asyncio.wait_for(self.peer_closed.wait(), 1)
+
+    async def test_gemini_custom_model_and_no_credential_logging_over_loopback(self):
+        part = {'inlineData': {'mimeType': 'image/png', 'data': json.loads(FIXTURE)['data'][0]['b64_json']}}
+        self.payload = json.dumps({'candidates': [{'content': {'parts': [part]}, 'finishReason': 'STOP'}]}).encode()
+        body = self.body(protocol='gemini', model='models/fixture-4', aspect_ratio='16:9', image_size='4K')
+        with self.assertNoLogs('httpx', logging.DEBUG), self.assertNoLogs('httpcore', logging.DEBUG):
+            report = await generate(body)
+        self.assertEqual(report['status'], 'success')
+        self.assertEqual(self.observations, [{
+            'route': b'POST /v1/models/fixture-4:generateContent HTTP/1.1',
+            'bearer': False, 'google_key': True, 'fields': ['contents', 'generationConfig'],
+            'image_config': {'aspectRatio': '16:9', 'imageSize': '4K'},
+        }])
+        await asyncio.wait_for(self.peer_closed.wait(), 1)
+
+    async def test_broken_framing_with_partial_json_is_not_a_missing_picture(self):
+        self.mode = 'interrupted'
+        self.payload = FIXTURE[:-20]
+        report = await generate(self.body())
+        self.assertEqual(len(self.observations), 1)
+        self.assertEqual(report['http_status'], 200)
+        self.assertEqual(report['error_code'], 'incomplete_response')
+        self.assertEqual(report['diagnostics']['received_bytes'], len(self.payload))
+        self.assertNotIn('image', report)
 
     async def test_partial_json_waits_and_reports_received_bytes_at_deadline(self):
         self.payload = FIXTURE[:-16]

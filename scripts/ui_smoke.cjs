@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const net = require('node:net');
-const {spawn} = require('node:child_process');
+const {spawn,execFileSync} = require('node:child_process');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const evidenceRoot = fs.realpathSync(process.env.UI_EVIDENCE_ROOT || os.tmpdir());
@@ -18,10 +18,64 @@ let app, appExit, appError, browser, logs = '', phase = 'startup';
 const startupFailure = () => Object.assign(new Error('owned_ui_server_start_failed'),{code:'OWNED_UI_START_FAILED'});
 let rejectFixture;
 const fixtureFailure = new Promise((resolve,reject)=>{rejectFixture=reject;});
-const upstream = http.createServer(async (req, res) => {
+let finishFirstChannel, concurrentJpeg;
+let firstChannelArrived;
+const firstChannelReady = new Promise(resolve=>{firstChannelArrived=resolve;});
+async function serveFixture(req, res) {
   try {
   const parts = []; for await (const chunk of req) parts.push(chunk);
   const body = JSON.parse(Buffer.concat(parts)); requests.push({key:req.headers.authorization, body, path:req.url});
+  if (body.prompt === 'Synthetic concurrent comparison.') {
+    assert.equal(req.socket.localPort,upstream.address().port);
+    assert.equal(req.url,'/v1/images/generations');
+    assert.equal(req.headers.authorization,'Bearer synthetic-image-first');
+    assert.equal(body.model,'gpt-image-2');
+    assert.ok(!('decode_limits' in body));
+    // This channel cannot finish until the second channel is already displayed.
+    finishFirstChannel = () => {
+      res.writeHead(200,{'Content-Type':'application/json'});
+      res.end(fs.readFileSync(path.join(root,'tests/fixtures/image_quality/response.json')));
+    };
+    firstChannelArrived();
+    return;
+  }
+  if (req.socket.localPort === secondUpstream.address().port) {
+    assert.equal(req.url,'/v1beta/models/gemini-3.1-flash-image:generateContent');
+    assert.equal(req.headers['x-goog-api-key'],'synthetic-image-second');
+    assert.equal(req.headers.authorization,undefined);
+    assert.equal(body.contents[0].parts[0].text,'Synthetic concurrent comparison.');
+    assert.deepEqual(Object.keys(body).sort(),['contents','generationConfig']);
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({candidates:[{finishReason:'STOP',content:{parts:[
+      {inlineData:{mimeType:'image/jpeg',data:concurrentJpeg}}
+    ]}}],modelVersion:'gemini-3.1-flash-image'}));
+    return;
+  }
+  if (req.url === '/relay/render') {
+    assert.equal(req.method,'POST');
+    assert.equal(req.headers.authorization,'Bearer synthetic-image-key');
+    assert.equal(req.headers['x-goog-api-key'],undefined);
+    assert.equal(body.model,'relay/image-next:1');
+    assert.equal(body.size,'3840x2160');
+    assert.ok(!('generationConfig' in body));
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({data:[{url:'https://127.0.0.1/synthetic-signed-image',revised_prompt:'private-rewrite'}]}));
+    return;
+  }
+  if (req.url.endsWith(':generateContent')) {
+    assert.equal(req.method,'POST');
+    assert.equal(req.headers.authorization,undefined);
+    assert.equal(req.headers['x-goog-api-key'],'synthetic-image-google');
+    assert.deepEqual(Object.keys(body).sort(),['contents','generationConfig']);
+    assert.deepEqual(body.generationConfig,{responseModalities:['TEXT','IMAGE'],imageConfig:{aspectRatio:'16:9',imageSize:'4K'}});
+    assert.equal(body.contents[0].parts[0].text,'Synthetic image fixture with geometric shapes.');
+    const image = JSON.parse(fs.readFileSync(path.join(root,'tests/fixtures/image_quality/response.json')));
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({candidates:[{finishReason:'STOP',content:{parts:[
+      {text:'synthetic-private-caption'}, {inlineData:{mimeType:'image/png',data:image.data[0].b64_json}}
+    ]}}],modelVersion:'synthetic-gemini-returned',usageMetadata:{promptTokenCount:0,totalTokenCount:12}}));
+    return;
+  }
   if (req.url.endsWith('/responses')) {
     assert.equal(body.model,'gpt-6-astra'); assert.equal(body.max_output_tokens,4096);
     assert.equal(body.reasoning.effort,'low'); assert.equal(body.store,false);
@@ -67,10 +121,13 @@ const upstream = http.createServer(async (req, res) => {
     res.end(JSON.stringify({choices:[{message:{content:'391',reasoning_content:'Visible reasoning for this fixture.'},finish_reason:'stop'}],usage:{prompt_tokens:10,completion_tokens:8}}));
   }
   } catch(error) {res.destroy();rejectFixture(error);}
-});
+}
+const upstream = http.createServer(serveFixture);
+const secondUpstream = http.createServer(serveFixture);
 
 Promise.race([fixtureFailure,(async () => {
   await new Promise(resolve => upstream.listen(0,'127.0.0.1',resolve));
+  await new Promise(resolve => secondUpstream.listen(0,'127.0.0.1',resolve));
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
   // Avoid colliding with an existing local Eval instance. Keep explicit port
   // overrides strict so that a busy port still fails before any client request.
@@ -270,6 +327,11 @@ Promise.race([fixtureFailure,(async () => {
   assert.ok(await page.locator('#history .history-card').count()>=1);
   await page.screenshot({path:path.join(data,'capacity-desktop.png'),fullPage:true});
   await page.goto(base+'/image-quality/'); await page.locator('.platform-nav').waitFor();
+  phase = 'image_default';
+  await page.waitForFunction(()=>document.querySelector('#model-preset').options.length>1);
+  assert.equal(await page.locator('#model-preset').inputValue(),'gpt-image-2');
+  assert.equal(await page.locator('#gemini-options').isVisible(),false);
+  assert.equal(await page.locator('#fetch-image-url').isChecked(),false);
   await page.locator('#base-url').fill(upstreamUrl);
   await page.locator('#api-key').fill('synthetic-image-key');
   await page.locator('#prompt').fill('Synthetic image fixture with geometric shapes.');
@@ -291,7 +353,9 @@ Promise.race([fixtureFailure,(async () => {
   await page.getByRole('button',{name:'导出指标',exact:true}).click();
   const imageReport = JSON.parse(fs.readFileSync(await (await imageReportPromise).path(),'utf8'));
   assert.equal(imageReport.scores.composition,4);
-  for (const forbidden of ['synthetic-image-key','Synthetic image fixture',upstreamUrl,'b64_json']) {
+  assert.equal(imageReport.image_source,'b64_json');
+  assert.equal('b64_json' in imageReport.image,false);
+  for (const forbidden of ['synthetic-image-key','Synthetic image fixture',upstreamUrl,'"b64_json":','iVBORw0KGgo']) {
     assert.ok(!JSON.stringify(imageReport).includes(forbidden));
   }
   const imageDownloadPromise = page.waitForEvent('download');
@@ -302,15 +366,193 @@ Promise.race([fixtureFailure,(async () => {
   await page.locator('#confirm-live').check(); await page.locator('#generate').click();
   await page.waitForFunction(()=>document.querySelectorAll('.sample-card').length===2);
   assert.match(await page.locator('.sample-card').last().textContent(),/接口拒绝鉴权/);
+  phase = 'image_custom_gpt';
+  const localOrigin = new URL(upstreamUrl).origin;
+  const sendImage = async (count, key, fetchLink=false) => {
+    await page.locator('#api-key').fill(key);
+    if (fetchLink) await page.locator('#fetch-image-url').check();
+    await page.locator('#confirm-live').check();
+    await page.locator('#generate').click();
+    await page.waitForFunction(n=>document.querySelectorAll('.sample-card').length===n,count);
+    assert.equal(await page.locator('#api-key').inputValue(),'');
+    assert.equal(await page.locator('#fetch-image-url').isChecked(),false);
+    assert.equal(await page.locator('#confirm-live').isChecked(),false);
+  };
+  await page.locator('#model-preset').selectOption('gpt-image-2.5-sunburst');
+  await page.locator('#model-mode').click();
+  await page.locator('#model').fill('relay/image-next:1');
+  await page.locator('#size').selectOption('3840x2160');
+  await page.locator('#base-url').fill(localOrigin+'/relay/render');
+  await page.locator('#exact-url').check();
+  await sendImage(3,'synthetic-image-key');
+  assert.equal(requests.at(-1).path,'/relay/render');
+  assert.match(await page.locator('.sample-card').last().textContent(),/只返回图片链接/);
+  assert.doesNotMatch(await page.locator('.sample-card').last().textContent(),/synthetic-signed-image|private-rewrite/);
+  phase = 'image_gemini';
+  await page.locator('#api-key').fill('synthetic-image-key');
+  await page.locator('#fetch-image-url').check();
+  await page.locator('#confirm-live').check();
+  await page.locator('input[name=protocol][value=gemini]').check();
+  for (const id of ['#base-url','#api-key']) assert.equal(await page.locator(id).inputValue(),'');
+  for (const id of ['#exact-url','#confirm-live','#fetch-image-url']) assert.equal(await page.locator(id).isChecked(),false);
+  assert.equal(await page.locator('#gpt-options').isVisible(),false);
+  assert.equal(await page.locator('#gemini-options').isVisible(),true);
+  await page.locator('#official-url').click();
+  assert.equal(await page.locator('#base-url').inputValue(),'https://generativelanguage.googleapis.com/v1beta');
+  await page.locator('#base-url').fill(localOrigin);
+  await page.locator('#model-preset').selectOption('gemini-3-pro-image');
+  await page.locator('#aspect-ratio').selectOption('16:9');
+  await page.locator('#image-size').selectOption('4K');
+  assert.equal(requests.length,imageCallsBefore+3);
+  await sendImage(4,'synthetic-image-google',true);
+  assert.equal(requests.at(-1).path,'/v1beta/models/gemini-3-pro-image:generateContent');
+  const lastImage = page.locator('.sample-card').last();
+  await lastImage.locator('img').evaluate(img=>img.decode());
+  assert.match(await lastImage.textContent(),/synthetic-gemini-returned/);
+  assert.match(await lastImage.textContent(),/inlineData/);
+  assert.doesNotMatch(await lastImage.textContent(),/synthetic-private-caption|synthetic-image-google|Synthetic image fixture/);
+  phase = 'image_gemini_template';
+  await page.locator('#confirm-live').check();
+  await page.locator('#model-mode').click();
+  assert.equal(await page.locator('#confirm-live').isChecked(),false);
+  await page.locator('#model').fill('models/new-image-v9');
+  await page.locator('#exact-url').check();
+  await page.locator('#base-url').fill(localOrigin+'/custom/{model}:generateContent');
+  await sendImage(5,'synthetic-image-google');
+  assert.equal(requests.at(-1).path,'/custom/new-image-v9:generateContent');
+  assert.equal(requests.length,imageCallsBefore+5);
+  assert.match(await lastImage.textContent(),/new-image-v9/);
+  const masked = [page.locator('#base-url'),page.locator('#prompt'),page.locator('#api-key')];
+  const captureImages = async (width,name) => {
+    // Capture one full-height viewport. Some Chromium builds repeat the first
+    // screen when a masked fullPage screenshot is tiled after a resize.
+    await page.setViewportSize({width,height:1000});
+    await page.evaluate(()=>document.fonts.ready);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+2),false);
+    const height = await page.evaluate(()=>document.documentElement.scrollHeight);
+    await page.setViewportSize({width,height});
+    await page.evaluate(()=>window.scrollTo(0,0));
+    assert.ok(await lastImage.evaluate(card=>card.getBoundingClientRect().bottom<=innerHeight+1));
+    await page.screenshot({path:path.join(data,name),mask:masked,maskColor:'#dae4df',animations:'disabled'});
+    await page.setViewportSize({width,height:1000});
+  };
+  for (const width of [390,900,1440]) {
+    await captureImages(width,'image-quality-gemini-'+width+'.png');
+  }
+  phase = 'image_cancel';
+  await page.locator('input[name=protocol][value=openai-images]').check();
+  assert.equal(await page.locator('#model').inputValue(),'relay/image-next:1');
+  assert.equal(await page.locator('#base-url').inputValue(),localOrigin+'/relay/render');
+  assert.equal(await page.locator('#exact-url').isChecked(),true);
+  await page.locator('#model-mode').click();
+  assert.equal(await page.locator('#model-preset').inputValue(),'gpt-image-2.5-sunburst');
+  await page.locator('#exact-url').uncheck();
+  await page.locator('#base-url').fill(upstreamUrl);
   await page.locator('#api-key').fill('synthetic-image-key');
   await page.locator('#prompt').fill('Synthetic delayed image fixture.');
   await page.locator('#confirm-live').check(); await page.locator('#generate').click();
   await page.locator('#cancel').click();
   await page.waitForFunction(()=>document.querySelector('#form-error').textContent.includes('停止本地等待'));
   assert.equal(await page.locator('#generate').isEnabled(),true);
-  await page.screenshot({path:path.join(data,'image-quality-desktop.png'),fullPage:true});
+  await captureImages(1440,'image-quality-errors.png');
   await page.locator('#clear').click(); assert.equal(await page.locator('.sample-card').count(),0);
   await page.reload(); assert.equal(await page.locator('#api-key').inputValue(),'');
+  phase = 'image_parallel_channels';
+  concurrentJpeg = execFileSync(python,['-B','-c',[
+    'import sys',
+    'from PIL import Image, ImageDraw',
+    'im = Image.new("RGB", (640, 960), "#f0cb85")',
+    'd = ImageDraw.Draw(im)',
+    'd.ellipse((150, 310, 490, 650), fill="#1b6155")',
+    'im.save(sys.stdout.buffer, format="JPEG")',
+  ].join('\n')],{timeout:10000}).toString('base64');
+  const secondOrigin = 'http://127.0.0.1:'+secondUpstream.address().port;
+  const firstPanel = page.locator('.composer[data-channel="1"]');
+  const secondPanel = page.locator('.composer[data-channel="2"]');
+  const dualStart = requests.length;
+  await page.locator('#base-url').fill(upstreamUrl);
+  await page.locator('#prompt').fill('Synthetic concurrent comparison.');
+  await page.locator('#api-key').fill('synthetic-image-first');
+  await page.locator('#decode-settings summary').click();
+  assert.equal(await page.locator('#max-edge').inputValue(),'12288');
+  await page.locator('#max-edge').fill('14000');
+  await page.locator('#max-megapixels').fill('32');
+  await page.locator('#max-image-mib').fill('110');
+  await page.locator('#decode-settings summary').click();
+  await page.locator('#confirm-live').check();
+  await page.locator('#add-channel').click();
+  assert.equal(await secondPanel.locator('textarea').inputValue(),'Synthetic concurrent comparison.');
+  assert.equal(await page.locator('#channel-2-max-edge').inputValue(),'14000');
+  assert.equal(await page.locator('#channel-2-confirm-live').isChecked(),false);
+  assert.equal(await page.locator('#channel-2-api-key').inputValue(),'');
+  assert.equal(await page.locator('#channel-2-base-url').inputValue(),'');
+  await secondPanel.locator('input[value=gemini]').check();
+  assert.equal(await firstPanel.locator('input[value=openai-images]').isChecked(),true);
+  await page.locator('#channel-2-base-url').fill(secondOrigin);
+  await page.locator('#channel-2-api-key').fill('synthetic-image-second');
+  await page.locator('#generate-all').click();
+  assert.equal(requests.length,dualStart);
+  assert.equal(await page.locator('#confirm-live').isChecked(),true);
+  await secondPanel.locator('textarea').fill('Synthetic changed comparison.');
+  assert.equal(await firstPanel.locator('textarea').inputValue(),'Synthetic changed comparison.');
+  assert.equal(await page.locator('#confirm-live').isChecked(),false);
+  await firstPanel.locator('textarea').fill('Synthetic concurrent comparison.');
+  await page.locator('#confirm-live').check();
+  await page.locator('#channel-2-confirm-live').check();
+  await page.locator('#generate-all').click();
+  await page.locator('.sample-card[data-source-channel="2"] img').waitFor({timeout:10000});
+  await Promise.race([firstChannelReady, new Promise((_,reject)=>setTimeout(()=>reject(new Error('first_channel_missing')),5000).unref())]);
+  assert.equal(await page.locator('#samples > .pending-sample:first-child').count(),1);
+  assert.equal(requests.length,dualStart+2);
+  assert.equal(await page.locator('#generate-all').isDisabled(),true);
+  assert.equal(await page.locator('#clear').isDisabled(),true);
+  for (const panel of [firstPanel,secondPanel]) {
+    assert.equal(await panel.locator('input[type=password]').inputValue(),'');
+    assert.equal(await panel.locator('input[type=checkbox]:checked').count(),0);
+  }
+  finishFirstChannel();
+  await page.locator('.sample-card[data-source-channel="1"] img').waitFor();
+  await page.locator('.sample-image').evaluateAll(imgs=>Promise.all(imgs.map(img=>img.decode())));
+  assert.deepEqual(await page.locator('#samples .sample-card').evaluateAll(cards=>cards.map(c=>c.dataset.sourceChannel)),['1','2']);
+  assert.deepEqual(await page.locator('.sample-image').evaluateAll(imgs=>imgs.map(img=>img.naturalWidth)),[64,640]);
+  const dualReport = JSON.parse(await page.locator('.sample-card pre').first().textContent());
+  assert.deepEqual(dualReport.settings.decode_limits,{max_edge:14000,max_megapixels:32,max_image_mib:110});
+  assert.equal(dualReport.channel_number,1);
+  assert.equal(await page.locator('.sample-card.failed').count(),0);
+  masked.splice(0,masked.length,page.locator('.composer input[type=url],.composer textarea,.composer input[type=password]'));
+  await captureImages(1440,'image-quality-desktop.png');
+  await captureImages(900,'image-quality-pair-900.png');
+  await captureImages(390,'image-quality-pair-390.png');
+  await page.locator('#compare').click();
+  for (const width of [390,900,1440]) {
+    await page.setViewportSize({width,height:1000});
+    assert.equal(await page.locator('.composer').first().isVisible(),false);
+    const boxes = await page.locator('.sample-image').evaluateAll(imgs=>imgs.map(img=>img.getBoundingClientRect().toJSON()));
+    assert.ok(Math.abs(boxes[0].top-boxes[1].top)<=2 && boxes[0].right<=boxes[1].left && boxes[1].right<=width);
+    await page.locator('.comparison').screenshot({path:path.join(data,'image-quality-comparison-'+width+'.png')});
+  }
+  await page.locator('#compare').click();
+  await page.locator('#sync-prompt').uncheck();
+  await firstPanel.locator('textarea').fill('Synthetic delayed image fixture.');
+  assert.equal(await secondPanel.locator('textarea').inputValue(),'Synthetic concurrent comparison.');
+  await page.locator('#api-key').fill('synthetic-image-key');
+  await page.locator('#channel-2-api-key').fill('synthetic-image-second');
+  await page.locator('#confirm-live').check();
+  await page.locator('#channel-2-confirm-live').check();
+  await page.locator('#generate-all').click();
+  await page.locator('.sample-card[data-source-channel="2"]').nth(1).waitFor();
+  await page.locator('#cancel').click();
+  await page.waitForFunction(()=>document.querySelector('#form-error').textContent.includes('停止本地等待'));
+  assert.equal(await page.locator('.sample-image').count(),3);
+  assert.equal(await page.locator('.pending-sample').count(),0);
+  await secondPanel.locator('.remove-channel').click();
+  assert.equal(await page.locator('.composer').count(),1);
+  assert.equal(await page.locator('.sample-image').count(),3);
+  await page.locator('#clear').click();
+  for (let i=0;i<5;i++) await page.locator('#add-channel').click();
+  assert.equal(await page.locator('#add-channel').isDisabled(),true);
+  assert.equal(await page.locator('.composer').count(),6);
+  assert.equal(await page.evaluate(()=>new Set([...document.querySelectorAll('[id]')].map(el=>el.id)).size===document.querySelectorAll('[id]').length),true);
   phase = 'shared_theme_responsive';
   for (const width of [390,900,1440,1920]) {
     let theme;
@@ -402,4 +644,6 @@ Promise.race([fixtureFailure,(async () => {
   for (const response of heldImageResponses) response.destroy();
   upstream.closeAllConnections();
   if(upstream.listening) await new Promise(resolve=>upstream.close(resolve));
+  secondUpstream.closeAllConnections();
+  if(secondUpstream.listening) await new Promise(resolve=>secondUpstream.close(resolve));
 });

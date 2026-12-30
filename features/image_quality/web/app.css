@@ -1,16 +1,55 @@
 .image-heading { display:flex; justify-content:space-between; align-items:center; gap:28px; margin-bottom:28px; }
 .image-heading h1 { margin-bottom:12px; }
-.image-heading>.muted { max-width:410px; }
-.image-workspace { display:grid; grid-template-columns:350px minmax(0,1fr); gap:32px; align-items:start; }
-.composer { margin:0; padding:22px; }
-.compact { gap:12px; }
+.channel-tools,.channel-options,.composer-heading,#batch-controls { display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+.channel-tools .hint,.channel-options>*,#batch-controls>* { margin:0; }
+.channel-options { margin-bottom:16px; }
+.composer-heading { justify-content:space-between; margin-bottom:16px; }
+.composer-heading h2 { margin:0; }
+.composer-grid { min-width:0; }
+.image-workspace { display:grid; grid-template-columns:370px minmax(0,1fr); gap:32px; align-items:start; }
+.image-workspace.multi,.image-workspace.photos-only { display:block; }
+.multi .composer-grid,.multi .sample-grid { display:grid; grid-template-columns:repeat(var(--columns),minmax(0,1fr)); gap:18px; }
+.multi .address-hint { min-height:3.2em; }
+#batch-controls { padding:18px 0 24px; margin-bottom:14px; border-bottom:1px solid var(--line); }
+.composer { min-width:0; margin:0; padding:22px; }
+.protocols { display:flex; gap:6px; margin:0 0 12px; padding:0; border:0; font-size:14px; }
+.protocols legend { margin-bottom:5px; padding:0; font-weight:400; }
+.protocols label { display:flex; flex:1; gap:7px; align-items:center; justify-content:center; margin:0; padding:9px 4px; border:1px solid var(--line); border-radius:7px; cursor:pointer; }
+.protocols label:has(:checked) { background:var(--soft); border-color:var(--accent); color:var(--accent); font-weight:650; }
+.protocols input { width:auto; margin:0; }
+.decode-settings { margin:0 0 14px; padding:12px; border:1px solid var(--line); border-radius:8px; font-size:14px; }
+.decode-settings summary { color:var(--accent); font-weight:600; }
+.decode-settings .hint { font-size:13px; margin-top:8px; }
+.composer .check { align-items:baseline; }
+.composer .check input { flex:none; }
+.field-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:12px 0 5px; }
+.field-heading label { margin:0; }
+.text-action { padding:0 1px; background:none; border:0; border-radius:2px; color:var(--accent); font-size:13px; }
+.text-action:hover { text-decoration:underline; text-underline-offset:3px; }
+.url-mode { margin:7px 0 3px; font-size:13px; }
+.address-hint { font-size:12px; overflow-wrap:anywhere; }
+.compact { gap:12px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.composer select { min-width:0; }
+.composer .error:empty, .composer .status:empty { display:none; }
+.composer .actions { margin-bottom:12px; }
 .comparison { min-width:0; padding-top:8px; }
-.comparison .dialog-heading { align-items:start; }
+.comparison .dialog-heading { align-items:start; flex-wrap:wrap; }
+.comparison .dialog-heading .actions { margin:0; }
+.comparison #clear { flex:none; }
 .sample-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; }
 .sample-card { min-width:0; border:1px solid var(--line); border-radius:12px; background:var(--surface); overflow:hidden; }
+.pending-sample { min-height:220px; display:grid; place-items:center; color:var(--muted); border:1px dashed var(--line); border-radius:12px; }
+.start-row { grid-column-start:1; }
+.sample-caption { padding:14px 18px; overflow-wrap:anywhere; }
+.sample-caption h3 { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:0; }
+.sample-caption .hint { margin:4px 0 0; }
+.open-image { display:block; cursor:zoom-in; }
 .sample-image { width:100%; height:330px; display:block; object-fit:contain; background:#e8eae3; }
-.sample-body { padding:18px; overflow-wrap:anywhere; }
-.sample-body h3 { margin-bottom:10px; }
+.multi .sample-image,.multi .failure-art { height:clamp(320px,34vw,500px); }
+.photos-only .sample-body,.photos-only .failed,.photos-only .composer-grid,.photos-only #channel-options,.photos-only #batch-controls { display:none; }
+.photos-only .sample-card { grid-column-start:auto; }
+.photos-only .sample-image { height:clamp(320px,65vh,780px); }
+.sample-body { padding:0 18px 18px; overflow-wrap:anywhere; }
 .sample-body .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 .sample-body .metric-grid div { min-width:0; }
 .sample-body pre { font-size:11px; }
@@ -23,5 +62,20 @@
 .empty-frame span { display:grid; place-items:center; width:105px; height:135px; border:1px solid #b6c8ba; color:#779383; border-radius:5px; background:linear-gradient(150deg,#e2e8de,#f6f5ef); font:italic 36px "Iowan Old Style",serif; }
 .empty-frame span:last-child { transform:translateY(12px); }
 .failure-art { display:grid; place-items:center; height:160px; background:#f3eee6; color:var(--danger); font-size:14px; }
-@media(max-width:1050px) { .image-workspace { grid-template-columns:310px minmax(0,1fr); gap:22px; } .sample-grid { grid-template-columns:1fr; } }
-@media(max-width:700px) { .image-heading { display:block; } .image-heading>.muted { margin-top:18px; } .image-workspace { grid-template-columns:1fr; } .compact { grid-template-columns:1fr 1fr; } .sample-image { height:380px; } .empty-state { padding:40px 18px; } }
+@media(max-width:1050px) {
+  .image-workspace { grid-template-columns:310px minmax(0,1fr); gap:22px; }
+  .sample-grid { grid-template-columns:1fr; }
+  .multi .composer-grid,.multi .sample-grid,.photos-only .sample-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media(max-width:700px) {
+  .image-heading { display:block; }
+  .channel-tools { margin-top:18px; }
+  .image-workspace,.multi .composer-grid,.multi .sample-grid { grid-template-columns:minmax(0,1fr); }
+  .sample-image { height:380px; }
+  .empty-state { padding:40px 18px; }
+  .photos-only .sample-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .photos-only .sample-caption { padding:10px; }
+  .photos-only .sample-caption h3 { font-size:13px; }
+  .photos-only .sample-caption .hint { font-size:12px; }
+  .photos-only .sample-image { height:55vw; }
+}
